@@ -1,6 +1,6 @@
 # CashCash pLTV and audience architecture
 
-The MVP delivers two weekly BigQuery tables (`user_pltv` and `audience`) for APP registrants from `2026-01-01`. CashCash maps `uid` to hashed PII internally and uploads conversions and audiences to Google Ads via Data Manager API. [Kickoff](https://docs.google.com/document/d/1-FMHgRbCQuMnpFny61GGw4dJkS0OpAzVl1gIlvk5Elc/edit) · [Project tracker](https://docs.google.com/spreadsheets/d/1D9Hxf2Otrrav_xvAEdwkVR3mnQFJ3MI25cm5BFj4PpA/edit#gid=565812101) · [UATAS data dictionary](./MRP数据字典.md)
+The MVP delivers two weekly BigQuery tables (`user_pltv` and `audience`) for APP registrants from `2026-01-01`. CashCash maps `uid` to hashed PII internally and uploads conversions and audiences to Google Ads via Data Manager API. [Kickoff](https://docs.google.com/document/d/1-FMHgRbCQuMnpFny61GGw4dJkS0OpAzVl1gIlvk5Elc/edit) · [Project tracker](https://docs.google.com/spreadsheets/d/1D9Hxf2Otrrav_xvAEdwkVR3mnQFJ3MI25cm5BFj4PpA/edit#gid=565812101) · [UATAS data dictionary](./DATA_DICTIONARY.md)
 
 ## pLTV definition
 
@@ -91,4 +91,4 @@ All fields listed for a table are non-null.
 
 ## Pre-release checks with CashCash
 
-Confirm production GCP project/dataset, region (`US` vs. `asia-southeast2`), and the open items in [MRP数据字典.md](./MRP数据字典.md) (2026+ incremental scope, `ocr`/`bind_card` split, `is_rollover`) before switching `workflow_settings.yaml` to production.
+Confirm production GCP project/dataset, region (`US` vs. `asia-southeast2`), and the open items in [DATA_DICTIONARY.md](./DATA_DICTIONARY.md) (2026+ incremental scope, `ocr`/`bind_card` split, `is_rollover`) before switching `workflow_settings.yaml` to production.
