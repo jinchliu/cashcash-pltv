@@ -77,7 +77,7 @@ All fields listed for a table are non-null.
 - **`user_pltv` (`type: "incremental"`, `uniqueKey: ["uid"]`):** One immutable row per `uid`. Weekly runs insert only newly eligible users (`register_time <= cutoff_dt - INTERVAL 7 DAY` and `uid` not yet in `user_pltv`), so `updated_at` marks the batch when each user was scored.
 - **`audience` (`type: "table"`):** One row per `(segment, uid)` for the latest weekly snapshot, full-refreshed each Monday as of `cutoff_dt`:
   - `high_pltv`: Users in `user_pltv` with `pltv > 0` and in the top 20% by `pltv`.
-  - `low_pltv_exclude`: Users in `user_pltv` with `pltv < 0`.
+  - `low_pltv_exclude`: Users in `user_pltv` in the bottom 20% by `pltv`.
   - `registered_no_apply`: Users with `register_time` in `[cutoff_dt - INTERVAL 30 DAY, cutoff_dt - INTERVAL 7 DAY)` and zero `apply` events before `cutoff_dt`.
 
 ## Sources

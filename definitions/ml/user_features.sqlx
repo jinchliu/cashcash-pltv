@@ -19,12 +19,27 @@ config {
   }
 }
 
+WITH eligible_users AS (
+  SELECT
+    uid,
+    install_time,
+    register_time,
+    os,
+    media_source,
+    IF(
+      campaign IS NULL,
+      "unattributed",
+      IF(COUNT(*) OVER (PARTITION BY campaign) >= 500, campaign, "other_campaign")
+    ) AS campaign
+  FROM ${ref("stg_users")}
+  WHERE register_time <= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.FEATURE_DAYS} DAY)
+)
 SELECT
   u.uid,
   u.register_time,
   COALESCE(LOWER(u.os), "unknown") AS os,
   COALESCE(u.media_source, "unattributed") AS media_source,
-  COALESCE(u.campaign, "unattributed") AS campaign,
+  u.campaign,
   IF(u.install_time IS NOT NULL, 1, 0) AS has_install_time,
   IF(
     u.install_time IS NOT NULL,
@@ -64,11 +79,10 @@ SELECT
       NULL
     )
   ) AS mins_to_first_apply
-FROM ${ref("stg_users")} AS u
+FROM eligible_users AS u
 LEFT JOIN ${ref("stg_user_events")} AS e
   ON u.uid = e.uid
   AND e.event_time < DATETIME_ADD(u.register_time, INTERVAL ${constants.FEATURE_DAYS} DAY)
-WHERE u.register_time <= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.FEATURE_DAYS} DAY)
 GROUP BY
   u.uid,
   u.register_time,

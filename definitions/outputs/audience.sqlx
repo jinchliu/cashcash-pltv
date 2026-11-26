@@ -13,7 +13,8 @@ WITH ranked_scores AS (
   SELECT
     uid,
     pltv,
-    ROW_NUMBER() OVER (ORDER BY pltv DESC, uid ASC) AS rn,
+    ROW_NUMBER() OVER (ORDER BY pltv DESC, uid ASC) AS rn_desc,
+    ROW_NUMBER() OVER (ORDER BY pltv ASC, uid ASC) AS rn_asc,
     COUNT(*) OVER () AS total_scored
   FROM ${ref("user_pltv")}
 ),
@@ -23,14 +24,15 @@ high_pltv AS (
     "high_pltv" AS segment
   FROM ranked_scores
   WHERE pltv > 0
-    AND rn <= CEIL(total_scored * 0.20)
+    AND rn_desc <= CEIL(total_scored * 0.20)
 ),
 low_pltv_exclude AS (
   SELECT
     uid,
     "low_pltv_exclude" AS segment
-  FROM ${ref("user_pltv")}
-  WHERE pltv < 0
+  FROM ranked_scores
+  WHERE rn_asc <= FLOOR(total_scored * 0.20)
+    AND NOT (pltv > 0 AND rn_desc <= CEIL(total_scored * 0.20))
 ),
 registered_no_apply AS (
   SELECT
