@@ -1,0 +1,25 @@
+config {
+  type: "table",
+  tags: ["weekly", "train"],
+  description: "Deduplicated APP registrants from raw users.",
+  assertions: {
+    uniqueKey: ["uid"],
+    nonNull: ["uid", "register_time"]
+  }
+}
+
+SELECT
+  uid,
+  install_time,
+  register_time,
+  country,
+  os,
+  media_source,
+  campaign
+FROM ${ref("users")}
+WHERE uid IS NOT NULL
+  AND register_time IS NOT NULL
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY uid
+  ORDER BY register_time DESC, install_time DESC
+) = 1

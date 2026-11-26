@@ -1,0 +1,27 @@
+config {
+  type: "table",
+  tags: ["weekly", "train"],
+  description: "Deduplicated T+7 frozen loan order snapshots.",
+  assertions: {
+    uniqueKey: ["order_no"],
+    nonNull: ["order_no", "uid", "is_disbursed", "is_rollover", "loan_amount"]
+  }
+}
+
+SELECT
+  order_no,
+  uid,
+  COALESCE(is_rollover, FALSE) AS is_rollover,
+  COALESCE(is_disbursed, FALSE) AS is_disbursed,
+  num_loan,
+  loan_time,
+  COALESCE(loan_amount, NUMERIC '0') AS loan_amount,
+  COALESCE(total_repay_amount, NUMERIC '0') AS total_repay_amount,
+  repayment_plan
+FROM ${ref("orders")}
+WHERE order_no IS NOT NULL
+  AND uid IS NOT NULL
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY order_no
+  ORDER BY loan_time DESC, num_loan DESC
+) = 1

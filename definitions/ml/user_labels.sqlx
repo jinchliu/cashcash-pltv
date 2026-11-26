@@ -1,0 +1,82 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Mature 180-day net cashflow labels (+30d settlement buffer) with chronological 80/20 train/eval split.",
+  assertions: {
+    uniqueKey: ["uid"],
+    nonNull: ["uid", "register_time", "observed_value", "is_eval"]
+  }
+}
+
+WITH mature_users AS (
+  SELECT
+    uid,
+    register_time
+  FROM ${ref("stg_users")}
+  WHERE register_time <= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.MATURITY_DAYS} DAY)
+),
+d180_borrowers AS (
+  SELECT DISTINCT
+    o.uid
+  FROM ${ref("stg_orders")} AS o
+  INNER JOIN mature_users AS u
+    USING (uid)
+  WHERE o.is_disbursed = TRUE
+    AND NOT o.is_rollover
+    AND o.loan_time >= u.register_time
+    AND o.loan_time < DATETIME_ADD(u.register_time, INTERVAL ${constants.HORIZON_DAYS} DAY)
+),
+included_orders AS (
+  SELECT
+    o.order_no,
+    o.uid,
+    o.loan_amount,
+    u.register_time
+  FROM ${ref("stg_orders")} AS o
+  INNER JOIN mature_users AS u
+    USING (uid)
+  LEFT JOIN d180_borrowers AS b
+    USING (uid)
+  WHERE o.is_disbursed = TRUE
+    AND (
+      (
+        NOT o.is_rollover
+        AND o.loan_time >= u.register_time
+        AND o.loan_time < DATETIME_ADD(u.register_time, INTERVAL ${constants.HORIZON_DAYS} DAY)
+      )
+      OR (
+        o.is_rollover
+        AND b.uid IS NOT NULL
+        AND o.loan_time >= u.register_time
+        AND o.loan_time < DATETIME_ADD(u.register_time, INTERVAL ${constants.MATURITY_DAYS} DAY)
+      )
+    )
+),
+repayments_by_order AS (
+  SELECT
+    r.order_no,
+    SUM(r.repay_amount) AS repay_amount
+  FROM ${ref("stg_repayments")} AS r
+  INNER JOIN included_orders AS io
+    USING (order_no)
+  WHERE r.repay_time < DATETIME_ADD(io.register_time, INTERVAL ${constants.MATURITY_DAYS} DAY)
+  GROUP BY r.order_no
+),
+user_cashflows AS (
+  SELECT
+    io.uid,
+    SUM(io.loan_amount) AS total_loan_amount,
+    SUM(COALESCE(ro.repay_amount, NUMERIC '0')) AS total_repay_amount
+  FROM included_orders AS io
+  LEFT JOIN repayments_by_order AS ro
+    USING (order_no)
+  GROUP BY io.uid
+)
+SELECT
+  u.uid,
+  u.register_time,
+  COALESCE(c.total_repay_amount, NUMERIC '0') - COALESCE(c.total_loan_amount, NUMERIC '0') AS observed_value,
+  CUME_DIST() OVER (ORDER BY u.register_time ASC, u.uid ASC) > 0.80 AS is_eval
+FROM mature_users AS u
+LEFT JOIN user_cashflows AS c
+  USING (uid)

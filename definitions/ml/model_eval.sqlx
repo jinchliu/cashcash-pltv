@@ -1,0 +1,50 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Out-of-time evaluation on the latest 20% mature cohort by predicted pLTV decile vs. training-cohort mean baseline.",
+  assertions: {
+    uniqueKey: ["score_decile"],
+    nonNull: ["score_decile", "users_cnt"]
+  }
+}
+
+WITH train_baseline AS (
+  SELECT
+    AVG(CAST(observed_value AS FLOAT64)) AS train_mean_value
+  FROM ${ref("user_labels")}
+  WHERE is_eval = FALSE
+),
+eval_predictions AS (
+  SELECT
+    p.uid,
+    p.predicted_observed_value AS pred_pltv,
+    CAST(l.observed_value AS FLOAT64) AS actual_value,
+    NTILE(10) OVER (ORDER BY p.predicted_observed_value DESC, p.uid ASC) AS score_decile
+  FROM ML.PREDICT(
+    MODEL ${ref("pltv_model")},
+    (
+      SELECT
+        f.* EXCEPT (register_time)
+      FROM ${ref("user_features")} AS f
+      INNER JOIN ${ref("user_labels")} AS l
+        USING (uid)
+      WHERE l.is_eval = TRUE
+    )
+  ) AS p
+  INNER JOIN ${ref("user_labels")} AS l
+    USING (uid)
+)
+SELECT
+  e.score_decile,
+  COUNT(*) AS users_cnt,
+  ROUND(AVG(e.pred_pltv), 2) AS avg_predicted_pltv,
+  ROUND(AVG(e.actual_value), 2) AS avg_actual_value,
+  ROUND(ANY_VALUE(b.train_mean_value), 2) AS train_mean_baseline,
+  ROUND(SUM(e.pred_pltv), 2) AS sum_predicted_pltv,
+  ROUND(SUM(e.actual_value), 2) AS sum_actual_value,
+  ROUND(AVG(ABS(e.actual_value - e.pred_pltv)), 2) AS model_mae,
+  ROUND(AVG(ABS(e.actual_value - b.train_mean_value)), 2) AS baseline_mae
+FROM eval_predictions AS e
+CROSS JOIN train_baseline AS b
+GROUP BY e.score_decile
+ORDER BY e.score_decile

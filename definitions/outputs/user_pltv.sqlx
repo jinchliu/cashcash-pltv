@@ -1,0 +1,25 @@
+config {
+  type: "incremental",
+  uniqueKey: ["uid"],
+  tags: ["weekly"],
+  dependencies: ["source_freshness"],
+  description: "Immutable 180-day pLTV score per user, inserting newly eligible D7 registrants each Monday.",
+  assertions: {
+    uniqueKey: ["uid"],
+    nonNull: ["uid", "pltv", "updated_at"]
+  }
+}
+
+SELECT
+  uid,
+  CAST(ROUND(predicted_observed_value, 2) AS NUMERIC) AS pltv,
+  CURRENT_TIMESTAMP() AS updated_at
+FROM ML.PREDICT(
+  MODEL ${ref("pltv_model")},
+  (
+    SELECT
+      f.* EXCEPT (register_time)
+    FROM ${ref("user_features")} AS f
+    ${when(incremental(), `LEFT JOIN ${self()} AS existing USING (uid) WHERE existing.uid IS NULL`)}
+  )
+)

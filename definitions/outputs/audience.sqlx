@@ -1,0 +1,61 @@
+config {
+  type: "table",
+  tags: ["weekly"],
+  dependencies: ["source_freshness"],
+  description: "Latest weekly audience memberships across value tiers and post-registration lifecycle state.",
+  assertions: {
+    uniqueKey: ["segment", "uid"],
+    nonNull: ["uid", "segment", "updated_at"]
+  }
+}
+
+WITH ranked_scores AS (
+  SELECT
+    uid,
+    pltv,
+    ROW_NUMBER() OVER (ORDER BY pltv DESC, uid ASC) AS rn,
+    COUNT(*) OVER () AS total_scored
+  FROM ${ref("user_pltv")}
+),
+high_pltv AS (
+  SELECT
+    uid,
+    "high_pltv" AS segment
+  FROM ranked_scores
+  WHERE pltv > 0
+    AND rn <= CEIL(total_scored * 0.20)
+),
+low_pltv_exclude AS (
+  SELECT
+    uid,
+    "low_pltv_exclude" AS segment
+  FROM ${ref("user_pltv")}
+  WHERE pltv < 0
+),
+registered_no_apply AS (
+  SELECT
+    u.uid,
+    "registered_no_apply" AS segment
+  FROM ${ref("stg_users")} AS u
+  WHERE u.register_time >= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL 30 DAY)
+    AND u.register_time < DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.FEATURE_DAYS} DAY)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM ${ref("stg_user_events")} AS e
+      WHERE e.uid = u.uid
+        AND e.event_name = "apply"
+        AND e.event_time < ${constants.CUTOFF_DT}
+    )
+),
+unioned AS (
+  SELECT uid, segment FROM high_pltv
+  UNION ALL
+  SELECT uid, segment FROM low_pltv_exclude
+  UNION ALL
+  SELECT uid, segment FROM registered_no_apply
+)
+SELECT
+  uid,
+  segment,
+  CURRENT_TIMESTAMP() AS updated_at
+FROM unioned

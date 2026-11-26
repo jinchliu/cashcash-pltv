@@ -1,0 +1,21 @@
+config {
+  type: "operations",
+  hasOutput: true,
+  tags: ["train"],
+  description: "BigQuery ML Boosted Tree Regressor predicting 180-day net value in IDR."
+}
+
+CREATE OR REPLACE MODEL ${self()}
+OPTIONS (
+  model_type = "BOOSTED_TREE_REGRESSOR",
+  input_label_cols = ["observed_value"],
+  data_split_method = "CUSTOM",
+  data_split_col = "is_eval"
+) AS
+SELECT
+  CAST(l.observed_value AS FLOAT64) AS observed_value,
+  l.is_eval,
+  f.* EXCEPT (uid, register_time)
+FROM ${ref("user_labels")} AS l
+INNER JOIN ${ref("user_features")} AS f
+  USING (uid)

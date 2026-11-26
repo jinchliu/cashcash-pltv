@@ -1,0 +1,7 @@
+dataformCoreVersion: 3.0.69
+defaultProject: uts-claude-sgp
+defaultLocation: US
+defaultDataset: dataform
+defaultAssertionDataset: dataform_assertions
+vars:
+  source_dataset: mrp_test

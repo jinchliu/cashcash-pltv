@@ -1,0 +1,24 @@
+config {
+  type: "table",
+  tags: ["weekly", "train"],
+  description: "Deduplicated post-registration user events.",
+  assertions: {
+    uniqueKey: ["event_no"],
+    nonNull: ["event_no", "uid", "event_time", "event_name"]
+  }
+}
+
+SELECT
+  event_no,
+  uid,
+  event_time,
+  LOWER(event_name) AS event_name
+FROM ${ref("user_events")}
+WHERE event_no IS NOT NULL
+  AND uid IS NOT NULL
+  AND event_time IS NOT NULL
+  AND event_name IS NOT NULL
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY event_no
+  ORDER BY event_time DESC
+) = 1

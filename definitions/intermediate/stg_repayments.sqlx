@@ -1,0 +1,24 @@
+config {
+  type: "table",
+  tags: ["weekly", "train"],
+  description: "Deduplicated repayment records (uid renamed to payer_uid; join via order_no for borrower attribution).",
+  assertions: {
+    uniqueKey: ["repay_no"],
+    nonNull: ["repay_no", "order_no", "repay_amount", "repay_time"]
+  }
+}
+
+SELECT
+  repay_no,
+  order_no,
+  uid AS payer_uid,
+  COALESCE(repay_amount, NUMERIC '0') AS repay_amount,
+  repay_time
+FROM ${ref("repayments")}
+WHERE repay_no IS NOT NULL
+  AND order_no IS NOT NULL
+  AND repay_time IS NOT NULL
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY repay_no
+  ORDER BY repay_time DESC
+) = 1

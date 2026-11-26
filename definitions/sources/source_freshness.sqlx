@@ -1,0 +1,27 @@
+config {
+  type: "assertion",
+  tags: ["weekly"],
+  description: "Ensures raw users and user_events cover the Sunday preceding cutoff_dt before weekly scoring."
+}
+
+WITH bounds AS (
+  SELECT
+    ${constants.CUTOFF_DT} AS cutoff_dt,
+    DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL 1 DAY) AS expected_sunday_start
+),
+latest AS (
+  SELECT
+    (SELECT MAX(register_time) FROM ${ref("users")} WHERE register_time < (SELECT cutoff_dt FROM bounds)) AS max_register_time,
+    (SELECT MAX(event_time) FROM ${ref("user_events")} WHERE event_time < (SELECT cutoff_dt FROM bounds)) AS max_event_time
+)
+SELECT
+  b.cutoff_dt,
+  b.expected_sunday_start,
+  l.max_register_time,
+  l.max_event_time
+FROM bounds AS b
+CROSS JOIN latest AS l
+WHERE l.max_register_time IS NULL
+  OR l.max_register_time < b.expected_sunday_start
+  OR l.max_event_time IS NULL
+  OR l.max_event_time < b.expected_sunday_start
