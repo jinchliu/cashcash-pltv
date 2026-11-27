@@ -116,8 +116,8 @@ All fields listed for a table are non-null.
 
 - **`user_pltv` (`type: "incremental"`, `uniqueKey: ["uid"]`):** One immutable row per eligible 24h-disbursed `uid`. Weekly runs insert newly synced converters (`uid` not yet in `user_pltv`); the same model and feature spec can be invoked online at `first_loan_time` once real-time data sync is enabled.
 - **`audience` (`type: "table"`):** One row per `(segment, uid)` for the latest weekly snapshot, full-refreshed each Monday as of `cutoff_dt`:
-  - `high_pltv`: D30-scored registrants (`audience_features`) with predicted D180 net value `> 0` and in the top 20% by predicted D30 score.
-  - `low_pltv_exclude`: D30-scored registrants in the bottom 20% by predicted D30 score (isolating high-risk early-default borrowers).
+  - `high_pltv`: D30-scored registrants (`audience_features`) with predicted D180 net value `> 0` and in the top 10% by predicted D30 score.
+  - `low_pltv_exclude`: D30-scored registrants with predicted D180 net value `< 0` (isolating high-risk early-default borrowers).
   - `registered_no_apply`: Users with `register_time` in `[cutoff_dt - INTERVAL 30 DAY, cutoff_dt - INTERVAL 7 DAY)` and zero `apply` events before `cutoff_dt`.
 
 ## Sources

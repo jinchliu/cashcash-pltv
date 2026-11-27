@@ -46,7 +46,6 @@ ranked_scores AS (
     uid,
     d30_pltv,
     ROW_NUMBER() OVER (ORDER BY d30_pltv DESC, uid ASC) AS rn_desc,
-    ROW_NUMBER() OVER (ORDER BY d30_pltv ASC, uid ASC) AS rn_asc,
     COUNT(*) OVER () AS total_scored
   FROM scored
 ),
@@ -56,15 +55,14 @@ high_pltv AS (
     "high_pltv" AS segment
   FROM ranked_scores
   WHERE d30_pltv > 0
-    AND rn_desc <= CEIL(total_scored * 0.20)
+    AND rn_desc <= CEIL(total_scored * 0.10)
 ),
 low_pltv_exclude AS (
   SELECT
     uid,
     "low_pltv_exclude" AS segment
   FROM ranked_scores
-  WHERE rn_asc <= FLOOR(total_scored * 0.20)
-    AND NOT (d30_pltv > 0 AND rn_desc <= CEIL(total_scored * 0.20))
+  WHERE d30_pltv < 0
 ),
 registered_no_apply AS (
   SELECT
