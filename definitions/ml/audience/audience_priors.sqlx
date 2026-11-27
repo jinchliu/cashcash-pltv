@@ -1,0 +1,35 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Single-row training split priors for the D30 Hurdle audience track (smoothed campaign encoding, Stage 2 residual centering and evaluation baselines).",
+  assertions: {
+    nonNull: [
+      "train_mean_value",
+      "train_borrower_rate",
+      "train_borrower_mean_raw",
+      "train_borrower_mean_clipped",
+      "train_borrower_mean_te_base"
+    ]
+  }
+}
+
+SELECT
+  AVG(CAST(observed_value AS FLOAT64)) AS train_mean_value,
+  AVG(IF(is_borrower, 1.0, 0.0)) AS train_borrower_rate,
+  AVG(IF(is_borrower, CAST(observed_value AS FLOAT64), NULL)) AS train_borrower_mean_raw,
+  AVG(
+    IF(
+      is_borrower,
+      LEAST(GREATEST(CAST(observed_value AS FLOAT64), -15000000.0), 60000000.0),
+      NULL
+    )
+  ) AS train_borrower_mean_clipped,
+  AVG(
+    IF(
+      is_borrower,
+      LEAST(GREATEST(CAST(observed_value AS FLOAT64), -10000000.0), 20000000.0),
+      NULL
+    )
+  ) AS train_borrower_mean_te_base
+FROM ${ref("audience_labels")}
+WHERE split = "train"

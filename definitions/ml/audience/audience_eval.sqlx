@@ -1,0 +1,97 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Decile calibration and stage-level diagnostics for the D30 Hurdle audience models on valid and untouched out-of-time test splits.",
+  assertions: {
+    uniqueKey: ["split", "score_decile"],
+    nonNull: ["split", "score_decile", "users_cnt"]
+  }
+}
+
+WITH eval_features AS (
+  SELECT
+    f.* EXCEPT (register_time)
+  FROM ${ref("audience_features")} AS f
+  INNER JOIN ${ref("audience_labels")} AS l
+    USING (uid)
+  WHERE l.split IN ("valid", "test")
+),
+borrower_preds AS (
+  SELECT
+    uid,
+    (SELECT prob FROM UNNEST(predicted_is_borrower_probs) WHERE label = TRUE) AS pred_borrower_prob
+  FROM ML.PREDICT(
+    MODEL ${ref("audience_borrower_model")},
+    (SELECT * FROM eval_features)
+  )
+),
+value_preds AS (
+  SELECT
+    v.uid,
+    v.predicted_centered_observed_value + p.train_borrower_mean_clipped AS pred_cond_value
+  FROM ML.PREDICT(
+    MODEL ${ref("audience_value_model")},
+    (SELECT * FROM eval_features)
+  ) AS v
+  CROSS JOIN ${ref("audience_priors")} AS p
+),
+eval_predictions AS (
+  SELECT
+    l.split,
+    l.uid,
+    l.is_borrower,
+    bp.pred_borrower_prob,
+    vp.pred_cond_value,
+    bp.pred_borrower_prob * vp.pred_cond_value AS pred_pltv,
+    CAST(l.observed_value AS FLOAT64) AS actual_value,
+    NTILE(10) OVER (
+      PARTITION BY l.split
+      ORDER BY bp.pred_borrower_prob * vp.pred_cond_value DESC, l.uid ASC
+    ) AS score_decile
+  FROM ${ref("audience_labels")} AS l
+  INNER JOIN borrower_preds AS bp
+    USING (uid)
+  INNER JOIN value_preds AS vp
+    USING (uid)
+  WHERE l.split IN ("valid", "test")
+),
+split_totals AS (
+  SELECT
+    split,
+    SUM(actual_value) AS split_total_actual_value
+  FROM eval_predictions
+  GROUP BY split
+)
+SELECT
+  e.split,
+  e.score_decile,
+  COUNT(*) AS users_cnt,
+  ROUND(AVG(e.pred_pltv), 2) AS avg_predicted_pltv,
+  ROUND(AVG(e.actual_value), 2) AS avg_actual_value,
+  ROUND(SAFE_DIVIDE(SUM(e.pred_pltv), SUM(e.actual_value)), 4) AS decile_calibration_ratio,
+  ROUND(AVG(e.pred_borrower_prob), 4) AS avg_pred_borrower_prob,
+  ROUND(AVG(IF(e.is_borrower, 1.0, 0.0)), 4) AS actual_borrower_rate,
+  ROUND(AVG(e.pred_cond_value), 2) AS avg_pred_cond_value,
+  ROUND(AVG(IF(e.is_borrower, e.actual_value, NULL)), 2) AS actual_cond_value,
+  ROUND(SUM(e.pred_pltv), 2) AS sum_predicted_pltv,
+  ROUND(SUM(e.actual_value), 2) AS sum_actual_value,
+  ROUND(SAFE_DIVIDE(SUM(e.actual_value), ANY_VALUE(t.split_total_actual_value)), 4) AS actual_value_share,
+  ROUND(ANY_VALUE(p.train_mean_value), 2) AS train_mean_baseline,
+  ROUND(AVG(ABS(e.actual_value - e.pred_pltv)), 2) AS model_mae,
+  ROUND(AVG(ABS(e.actual_value - p.train_mean_value)), 2) AS baseline_mae,
+  ROUND(AVG(ABS(e.actual_value)), 2) AS zero_baseline_mae
+FROM eval_predictions AS e
+INNER JOIN split_totals AS t
+  USING (split)
+CROSS JOIN ${ref("audience_priors")} AS p
+GROUP BY e.split, e.score_decile
+ORDER BY e.split, e.score_decile
+
+post_operations {
+  ASSERT (
+    SELECT COUNT(*) = 20 AND SUM(users_cnt) = (
+      SELECT COUNT(*) FROM ${ref("audience_labels")} WHERE split IN ("valid", "test")
+    )
+    FROM ${self()}
+  ) AS "D30 audience evaluation must cover all 10 deciles and every user in valid and test splits."
+}

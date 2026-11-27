@@ -1,0 +1,35 @@
+config {
+  type: "operations",
+  hasOutput: true,
+  tags: ["train"],
+  description: "Stage 2 D30 Hurdle regressor predicting mean-centered conditional 180-day net value (observed_value - train_borrower_mean_clipped) for borrowers."
+}
+
+CREATE OR REPLACE MODEL ${self()}
+OPTIONS (
+  model_type = "BOOSTED_TREE_REGRESSOR",
+  tree_method = "HIST",
+  max_iterations = 80,
+  learn_rate = 0.05,
+  early_stop = TRUE,
+  min_rel_progress = 0.00001,
+  max_tree_depth = 5,
+  min_tree_child_weight = 100,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  l2_reg = 25.0,
+  input_label_cols = ["centered_observed_value"],
+  data_split_method = "CUSTOM",
+  data_split_col = "is_valid"
+) AS
+SELECT
+  LEAST(GREATEST(CAST(l.observed_value AS FLOAT64), -15000000.0), 60000000.0)
+    - p.train_borrower_mean_clipped AS centered_observed_value,
+  l.split = "valid" AS is_valid,
+  f.* EXCEPT (uid, register_time)
+FROM ${ref("audience_labels")} AS l
+INNER JOIN ${ref("audience_features")} AS f
+  USING (uid)
+CROSS JOIN ${ref("audience_priors")} AS p
+WHERE l.split IN ("train", "valid")
+  AND l.is_borrower = TRUE

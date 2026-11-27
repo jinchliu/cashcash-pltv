@@ -2,28 +2,60 @@ config {
   type: "table",
   tags: ["weekly"],
   dependencies: ["source_freshness"],
-  description: "Latest weekly audience memberships across value tiers and post-registration lifecycle state.",
+  description: "Latest weekly Customer Match audience memberships driven by D30 Hurdle value scoring (high_pltv, low_pltv_exclude) and lifecycle state (registered_no_apply).",
   assertions: {
     uniqueKey: ["segment", "uid"],
     nonNull: ["uid", "segment", "updated_at"]
   }
 }
 
-WITH ranked_scores AS (
+WITH target_features AS (
+  SELECT
+    f.* EXCEPT (register_time)
+  FROM ${ref("audience_features")} AS f
+),
+borrower_preds AS (
   SELECT
     uid,
-    pltv,
-    ROW_NUMBER() OVER (ORDER BY pltv DESC, uid ASC) AS rn_desc,
-    ROW_NUMBER() OVER (ORDER BY pltv ASC, uid ASC) AS rn_asc,
+    (SELECT prob FROM UNNEST(predicted_is_borrower_probs) WHERE label = TRUE) AS pred_borrower_prob
+  FROM ML.PREDICT(
+    MODEL ${ref("audience_borrower_model")},
+    (SELECT * FROM target_features)
+  )
+),
+value_preds AS (
+  SELECT
+    v.uid,
+    v.predicted_centered_observed_value + p.train_borrower_mean_clipped AS pred_cond_value
+  FROM ML.PREDICT(
+    MODEL ${ref("audience_value_model")},
+    (SELECT * FROM target_features)
+  ) AS v
+  CROSS JOIN ${ref("audience_priors")} AS p
+),
+scored AS (
+  SELECT
+    bp.uid,
+    bp.pred_borrower_prob * vp.pred_cond_value AS d30_pltv
+  FROM borrower_preds AS bp
+  INNER JOIN value_preds AS vp
+    USING (uid)
+),
+ranked_scores AS (
+  SELECT
+    uid,
+    d30_pltv,
+    ROW_NUMBER() OVER (ORDER BY d30_pltv DESC, uid ASC) AS rn_desc,
+    ROW_NUMBER() OVER (ORDER BY d30_pltv ASC, uid ASC) AS rn_asc,
     COUNT(*) OVER () AS total_scored
-  FROM ${ref("user_pltv")}
+  FROM scored
 ),
 high_pltv AS (
   SELECT
     uid,
     "high_pltv" AS segment
   FROM ranked_scores
-  WHERE pltv > 0
+  WHERE d30_pltv > 0
     AND rn_desc <= CEIL(total_scored * 0.20)
 ),
 low_pltv_exclude AS (
@@ -32,15 +64,15 @@ low_pltv_exclude AS (
     "low_pltv_exclude" AS segment
   FROM ranked_scores
   WHERE rn_asc <= FLOOR(total_scored * 0.20)
-    AND NOT (pltv > 0 AND rn_desc <= CEIL(total_scored * 0.20))
+    AND NOT (d30_pltv > 0 AND rn_desc <= CEIL(total_scored * 0.20))
 ),
 registered_no_apply AS (
   SELECT
     u.uid,
     "registered_no_apply" AS segment
   FROM ${ref("stg_users")} AS u
-  WHERE u.register_time >= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL 30 DAY)
-    AND u.register_time < DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.FEATURE_DAYS} DAY)
+  WHERE u.register_time >= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.NO_APPLY_MAX_DAYS} DAY)
+    AND u.register_time < DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.NO_APPLY_MIN_DAYS} DAY)
     AND NOT EXISTS (
       SELECT 1
       FROM ${ref("stg_user_events")} AS e

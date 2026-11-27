@@ -1,0 +1,89 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Mature 180-day net cashflow labels (+30d settlement buffer) for new APP users disbursed within 24h of install, split chronologically 70/15/15.",
+  assertions: {
+    uniqueKey: ["uid"],
+    nonNull: ["uid", "first_loan_time", "observed_value", "split"]
+  }
+}
+
+WITH first_loans AS (
+  SELECT
+    o.uid,
+    o.loan_time AS first_loan_time,
+    ROW_NUMBER() OVER (PARTITION BY o.uid ORDER BY o.loan_time ASC, o.order_no ASC) AS rn
+  FROM ${ref("stg_orders")} AS o
+  WHERE o.is_disbursed = TRUE
+    AND NOT o.is_rollover
+    AND o.loan_amount > 0
+),
+mature_converters AS (
+  SELECT
+    u.uid,
+    fl.first_loan_time,
+    CUME_DIST() OVER (ORDER BY fl.first_loan_time ASC, u.uid ASC) AS conversion_percentile
+  FROM ${ref("stg_users")} AS u
+  INNER JOIN first_loans AS fl
+    ON u.uid = fl.uid
+    AND fl.rn = 1
+  WHERE u.install_time IS NOT NULL
+    AND DATETIME_DIFF(fl.first_loan_time, u.install_time, MINUTE)
+      BETWEEN 0 AND ${constants.CONVERSION_WINDOW_HOURS} * 60
+    AND fl.first_loan_time <= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.MATURITY_DAYS} DAY)
+),
+included_orders AS (
+  SELECT
+    o.order_no,
+    o.uid,
+    o.loan_amount,
+    mc.first_loan_time
+  FROM ${ref("stg_orders")} AS o
+  INNER JOIN mature_converters AS mc
+    USING (uid)
+  WHERE o.is_disbursed = TRUE
+    AND (
+      (
+        NOT o.is_rollover
+        AND o.loan_time >= mc.first_loan_time
+        AND o.loan_time < DATETIME_ADD(mc.first_loan_time, INTERVAL ${constants.HORIZON_DAYS} DAY)
+      )
+      OR (
+        o.is_rollover
+        AND o.loan_time >= mc.first_loan_time
+        AND o.loan_time < DATETIME_ADD(mc.first_loan_time, INTERVAL ${constants.MATURITY_DAYS} DAY)
+      )
+    )
+),
+repayments_by_order AS (
+  SELECT
+    r.order_no,
+    SUM(r.repay_amount) AS repay_amount
+  FROM ${ref("stg_repayments")} AS r
+  INNER JOIN included_orders AS io
+    USING (order_no)
+  WHERE r.repay_time < DATETIME_ADD(io.first_loan_time, INTERVAL ${constants.MATURITY_DAYS} DAY)
+  GROUP BY r.order_no
+),
+user_cashflows AS (
+  SELECT
+    io.uid,
+    SUM(io.loan_amount) AS total_loan_amount,
+    SUM(COALESCE(ro.repay_amount, NUMERIC '0')) AS total_repay_amount
+  FROM included_orders AS io
+  LEFT JOIN repayments_by_order AS ro
+    USING (order_no)
+  GROUP BY io.uid
+)
+SELECT
+  mc.uid,
+  mc.first_loan_time,
+  COALESCE(c.total_repay_amount, NUMERIC '0') - COALESCE(c.total_loan_amount, NUMERIC '0') AS observed_value,
+  CASE
+    WHEN mc.conversion_percentile <= 0.70 THEN "train"
+    WHEN mc.conversion_percentile <= 0.85 THEN "valid"
+    ELSE "test"
+  END AS split
+FROM mature_converters AS mc
+LEFT JOIN user_cashflows AS c
+  USING (uid)

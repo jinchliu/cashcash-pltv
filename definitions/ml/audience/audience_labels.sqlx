@@ -1,17 +1,18 @@
 config {
   type: "table",
   tags: ["train"],
-  description: "Mature 180-day net cashflow labels (+30d settlement buffer) with chronological 80/20 train/eval split.",
+  description: "Mature 180-day borrower and net cashflow labels (+30d settlement buffer) for all APP registrants, split chronologically 70/15/15.",
   assertions: {
     uniqueKey: ["uid"],
-    nonNull: ["uid", "register_time", "observed_value", "is_eval"]
+    nonNull: ["uid", "register_time", "is_borrower", "observed_value", "split"]
   }
 }
 
 WITH mature_users AS (
   SELECT
     uid,
-    register_time
+    register_time,
+    CUME_DIST() OVER (ORDER BY register_time ASC, uid ASC) AS registration_percentile
   FROM ${ref("stg_users")}
   WHERE register_time <= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.MATURITY_DAYS} DAY)
 ),
@@ -75,8 +76,15 @@ user_cashflows AS (
 SELECT
   u.uid,
   u.register_time,
+  b.uid IS NOT NULL AS is_borrower,
   COALESCE(c.total_repay_amount, NUMERIC '0') - COALESCE(c.total_loan_amount, NUMERIC '0') AS observed_value,
-  CUME_DIST() OVER (ORDER BY u.register_time ASC, u.uid ASC) > 0.80 AS is_eval
+  CASE
+    WHEN u.registration_percentile <= 0.70 THEN "train"
+    WHEN u.registration_percentile <= 0.85 THEN "valid"
+    ELSE "test"
+  END AS split
 FROM mature_users AS u
+LEFT JOIN d180_borrowers AS b
+  USING (uid)
 LEFT JOIN user_cashflows AS c
   USING (uid)

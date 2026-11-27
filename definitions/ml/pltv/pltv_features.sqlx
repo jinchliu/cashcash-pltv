@@ -1,0 +1,147 @@
+config {
+  type: "table",
+  tags: ["weekly", "train"],
+  description: "Conversion-moment features strictly available at first_loan_time for new APP users disbursed within 24h of install (zero post-disbursement wait).",
+  assertions: {
+    uniqueKey: ["uid"],
+    nonNull: [
+      "uid",
+      "first_loan_time",
+      "os",
+      "media_source",
+      "campaign",
+      "campaign_val_te",
+      "first_loan_amount",
+      "first_contract_repay",
+      "login_cnt_pre_loan",
+      "apply_cnt_pre_loan",
+      "total_events_pre_loan"
+    ]
+  }
+}
+
+WITH first_loans AS (
+  SELECT
+    o.uid,
+    o.loan_time AS first_loan_time,
+    CAST(o.loan_amount AS FLOAT64) AS first_loan_amount,
+    CAST(o.total_repay_amount AS FLOAT64) AS first_contract_repay,
+    ARRAY_LENGTH(JSON_QUERY_ARRAY(o.repayment_plan)) AS first_n_periods,
+    (
+      SELECT MAX(DATETIME_DIFF(PARSE_DATETIME("%Y-%m-%d %H:%M:%S", JSON_VALUE(p, "$.due_time")), o.loan_time, DAY))
+      FROM UNNEST(JSON_QUERY_ARRAY(o.repayment_plan)) AS p
+    ) AS first_tenor_days,
+    (
+      SELECT SUM(IF(CAST(JSON_VALUE(p, "$.period") AS INT64) = 1, CAST(JSON_VALUE(p, "$.amount") AS FLOAT64), 0.0))
+      FROM UNNEST(JSON_QUERY_ARRAY(o.repayment_plan)) AS p
+    ) AS first_period_amt,
+    ROW_NUMBER() OVER (PARTITION BY o.uid ORDER BY o.loan_time ASC, o.order_no ASC) AS rn
+  FROM ${ref("stg_orders")} AS o
+  WHERE o.is_disbursed = TRUE
+    AND NOT o.is_rollover
+    AND o.loan_amount > 0
+),
+eligible_converters AS (
+  SELECT
+    u.uid,
+    u.install_time,
+    u.register_time,
+    COALESCE(LOWER(u.os), "unknown") AS os,
+    COALESCE(u.media_source, "unattributed") AS media_source,
+    CASE
+      WHEN u.campaign IS NULL THEN "unattributed"
+      WHEN v_exact.campaign IS NOT NULL THEN v_exact.campaign
+      ELSE "other_campaign"
+    END AS campaign,
+    fl.first_loan_time,
+    fl.first_loan_amount,
+    fl.first_contract_repay,
+    fl.first_n_periods,
+    fl.first_tenor_days,
+    fl.first_period_amt
+  FROM ${ref("stg_users")} AS u
+  INNER JOIN first_loans AS fl
+    ON u.uid = fl.uid
+    AND fl.rn = 1
+  LEFT JOIN ${ref("pltv_campaign_vocabulary")} AS v_exact
+    ON u.campaign = v_exact.campaign
+    AND v_exact.campaign NOT IN ("unattributed", "other_campaign")
+  WHERE u.install_time IS NOT NULL
+    AND DATETIME_DIFF(fl.first_loan_time, u.install_time, MINUTE)
+      BETWEEN 0 AND ${constants.CONVERSION_WINDOW_HOURS} * 60
+    AND fl.first_loan_time < ${constants.CUTOFF_DT}
+),
+pre_loan_events AS (
+  SELECT
+    c.uid,
+    COUNTIF(e.event_name = "login") AS login_cnt_pre_loan,
+    COUNTIF(e.event_name = "apply") AS apply_cnt_pre_loan,
+    COUNT(e.event_no) AS total_events_pre_loan,
+    MIN(IF(e.event_name = "ocr", e.event_time, NULL)) AS first_ocr_time,
+    MIN(IF(e.event_name = "bind_card", e.event_time, NULL)) AS first_bind_card_time,
+    MIN(IF(e.event_name = "apply", e.event_time, NULL)) AS first_apply_time
+  FROM eligible_converters AS c
+  LEFT JOIN ${ref("stg_user_events")} AS e
+    ON c.uid = e.uid
+    AND e.event_time <= c.first_loan_time
+  GROUP BY c.uid
+)
+SELECT
+  c.uid,
+  c.first_loan_time,
+  c.os,
+  c.media_source,
+  c.campaign,
+  COALESCE(v.campaign_val_te, p.train_mean_te_base) AS campaign_val_te,
+  c.first_loan_amount,
+  c.first_contract_repay,
+  SAFE_DIVIDE(c.first_contract_repay - c.first_loan_amount, c.first_loan_amount) AS first_markup_rate,
+  c.first_n_periods,
+  c.first_tenor_days,
+  SAFE_DIVIDE(c.first_period_amt, NULLIF(c.first_contract_repay, 0.0)) AS first_period_amt_ratio,
+  EXTRACT(HOUR FROM c.first_loan_time) AS first_loan_hour_wib,
+  EXTRACT(DAYOFWEEK FROM c.first_loan_time) AS first_loan_dayofweek_wib,
+  EXTRACT(HOUR FROM c.register_time) AS reg_hour_wib,
+  EXTRACT(DAYOFWEEK FROM c.register_time) AS reg_dayofweek_wib,
+  GREATEST(DATETIME_DIFF(c.register_time, c.install_time, MINUTE) / 60.0, 0.0) AS install_to_reg_hours,
+  GREATEST(DATETIME_DIFF(c.first_loan_time, c.install_time, MINUTE) / 60.0, 0.0) AS install_to_loan_hours,
+  GREATEST(DATETIME_DIFF(c.first_loan_time, c.register_time, MINUTE) / 60.0, 0.0) AS reg_to_loan_hours,
+  pe.login_cnt_pre_loan,
+  pe.apply_cnt_pre_loan,
+  pe.total_events_pre_loan,
+  IF(
+    pe.first_ocr_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(pe.first_ocr_time, c.register_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_to_ocr,
+  IF(
+    pe.first_bind_card_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(pe.first_bind_card_time, c.register_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_to_bind_card,
+  IF(
+    pe.first_apply_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(pe.first_apply_time, c.register_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_to_first_apply,
+  IF(
+    pe.first_ocr_time IS NOT NULL AND pe.first_bind_card_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(pe.first_bind_card_time, pe.first_ocr_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_ocr_to_bind_card,
+  IF(
+    pe.first_bind_card_time IS NOT NULL AND pe.first_apply_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(pe.first_apply_time, pe.first_bind_card_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_bind_to_apply,
+  IF(
+    pe.first_apply_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(c.first_loan_time, pe.first_apply_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_apply_to_loan
+FROM eligible_converters AS c
+INNER JOIN pre_loan_events AS pe
+  USING (uid)
+LEFT JOIN ${ref("pltv_campaign_vocabulary")} AS v
+  ON c.campaign = v.campaign
+CROSS JOIN ${ref("pltv_priors")} AS p

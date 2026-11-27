@@ -1,0 +1,47 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Train-only campaign vocabulary (>= 100 24h-disbursed conversions) with Bayesian-smoothed SQL target encoding for 180-day net value.",
+  assertions: {
+    uniqueKey: ["campaign"],
+    nonNull: ["campaign", "campaign_val_te"]
+  }
+}
+
+WITH train_converters AS (
+  SELECT
+    COALESCE(u.campaign, "unattributed") AS raw_campaign,
+    LEAST(GREATEST(CAST(l.observed_value AS FLOAT64), -10000000.0), 20000000.0) AS te_value
+  FROM ${ref("stg_users")} AS u
+  INNER JOIN ${ref("pltv_labels")} AS l
+    USING (uid)
+  WHERE l.split = "train"
+),
+kept_campaigns AS (
+  SELECT
+    raw_campaign AS campaign
+  FROM train_converters
+  WHERE raw_campaign != "unattributed"
+  GROUP BY raw_campaign
+  HAVING COUNT(*) >= 100
+),
+bucketed AS (
+  SELECT
+    CASE
+      WHEN t.raw_campaign = "unattributed" THEN "unattributed"
+      WHEN k.campaign IS NULL THEN "other_campaign"
+      ELSE t.raw_campaign
+    END AS campaign,
+    t.te_value
+  FROM train_converters AS t
+  LEFT JOIN kept_campaigns AS k
+    ON t.raw_campaign = k.campaign
+)
+SELECT
+  b.campaign,
+  COUNT(*) AS train_converters_cnt,
+  (SUM(b.te_value) + 100.0 * ANY_VALUE(p.train_mean_te_base))
+    / (COUNT(*) + 100.0) AS campaign_val_te
+FROM bucketed AS b
+CROSS JOIN ${ref("pltv_priors")} AS p
+GROUP BY b.campaign

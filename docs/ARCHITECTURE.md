@@ -1,30 +1,58 @@
 # CashCash pLTV and audience architecture
 
-The MVP delivers two weekly BigQuery tables (`user_pltv` and `audience`) for APP registrants from `2026-01-01`. CashCash maps `uid` to hashed PII internally and uploads conversions and audiences to Google Ads via Data Manager API. [Kickoff](https://docs.google.com/document/d/1-FMHgRbCQuMnpFny61GGw4dJkS0OpAzVl1gIlvk5Elc/edit) · [Project tracker](https://docs.google.com/spreadsheets/d/1D9Hxf2Otrrav_xvAEdwkVR3mnQFJ3MI25cm5BFj4PpA/edit#gid=565812101) · [UATAS data dictionary](./DATA_DICTIONARY.md)
+The MVP delivers two BigQuery output tables (`user_pltv` and `audience`) for APP registrants from `2026-01-01`. CashCash maps `uid` to hashed PII internally and uploads conversion values and Customer Match audiences to Google Ads via Data Manager API. [Kickoff](https://docs.google.com/document/d/1-FMHgRbCQuMnpFny61GGw4dJkS0OpAzVl1gIlvk5Elc/edit) · [Project tracker](https://docs.google.com/spreadsheets/d/1D9Hxf2Otrrav_xvAEdwkVR3mnQFJ3MI25cm5BFj4PpA/edit#gid=565812101) · [UATAS data dictionary](./DATA_DICTIONARY.md)
 
-## pLTV definition
+## Target definition (180-day net cashflow)
 
-- **Anchor and horizon:** Day zero (`D0`) is `users.register_time` (WIB, UTC+7). The prediction window is **180 days** (6 months) plus a **30-day** settlement buffer, so registration cohorts mature at `D0 + 210 days`.
-- **Included loans:** Deduplicated `orders` with `is_disbursed = true` where either:
-  1. `NOT is_rollover` and `loan_time` is in `[D0, D0 + 180 days)`, or
-  2. `is_rollover` (`loan_amount = 0`) and `loan_time` is in `[D0, D0 + 210 days)` for users with at least one loan in (1).
-- **Included repayments:** Deduplicated `repayments` joined to included loans by `order_no` (attributed to borrower `orders.uid`) with `repay_time < D0 + 210 days`.
+Both modeling tracks share the same 180-day net value formula anchored at $T_0$ (WIB, UTC+7), with a **30-day** settlement buffer so cohorts mature at $T_0 + 210\text{ days}$:
 
-**Observed value (IDR):**
+- **Included loans:** Deduplicated `orders` with `is_disbursed = TRUE` where either:
+  1. `NOT is_rollover` and `loan_time` is in $[T_0,\, T_0 + 180\text{ days})$, or
+  2. `is_rollover` (`loan_amount = 0`) and `loan_time` is in $[T_0,\, T_0 + 210\text{ days})$ for users with at least one loan in (1).
+- **Included repayments:** Deduplicated `repayments` joined to included loans by `order_no` (attributed to borrower `orders.uid`) with `repay_time < T_0 + 210 days`.
 
 $$
-\text{Observed value}
+\text{Observed value (IDR)}
 = \sum_{\text{included repayments}} \text{repay\_amount}
 - \sum_{\text{included loans}} \text{loan\_amount}
 $$
 
-**Predicted value (`pLTV`):** Uses attribution from `users` and post-registration behavior from `user_events` in the first **7 days** (`event_time < DATETIME_ADD(register_time, INTERVAL 7 DAY)`), excluding `orders` and `repayments`.
+## Two modeling tracks
+
+The pipeline separates **conversion-moment value prediction (`user_pltv`)** from **D30 lifecycle audience scoring (`audience`)**:
+
+### 1. Conversion pLTV (`user_pltv` → Google Ads VBB)
+
+- **Population and anchor ($T_0$):** New APP users (`install_time IS NOT NULL`) whose first disbursed non-rollover loan (`first_loan_time`) occurs within **24 hours of `install_time`** (`DATETIME_DIFF(first_loan_time, install_time, MINUTE) BETWEEN 0 AND 1440`). $T_0 = \text{first\_loan\_time}$.
+- **Features (`pltv_features`, strictly `<= first_loan_time`):** Zero post-disbursement wait so the same feature contract supports future real-time scoring once live data sync is enabled:
+  - First-loan attributes: `first_loan_amount`, `first_contract_repay`, contract markup rate, installment period count, total tenor days, Period-1 share, disbursement hour and day of week.
+  - Attribution: `os`, `media_source`, train-only `campaign` vocabulary (`>= 100` training conversions; others map to `other_campaign` / `unattributed`), Bayesian-smoothed SQL target encoding (`campaign_val_te`), and install/register/loan elapsed hours.
+  - Pre-loan funnel events (`event_time <= first_loan_time`): pre-loan login, apply and total event counts, plus OCR/bind-card/apply/loan step latencies.
+- **Model (`pltv_model`):** Single-stage mean-centered BQML `BOOSTED_TREE_REGRESSOR` (`tree_method = "HIST"`, default `LABEL_ENCODING`, L2 regularization, `early_stop` on `valid`) trained on chronological **70/15/15** (`train` / `valid` / `test`) split of mature 24h converters (`first_loan_time <= cutoff_dt - INTERVAL 210 DAY`). Fits clipped centered residuals (`LEAST(GREATEST(observed_value, -15M), 60M) - train_mean_clipped`); `train_mean_clipped` from `pltv_priors` is added back at inference:
 
 $$
-\mathrm{pLTV}
-= \mathbb{E}\!\left[
-\text{Observed value} \mid \text{users and first-7-day user\_events}
-\right]
+\mathrm{pLTV}_{\text{conv}}
+= \mathbb{E}\!\left[\text{Observed value} \mid X_{\le \text{first\_loan\_time}}\right]
+$$
+
+### 2. Audience value scoring (`audience` → Google Ads Customer Match)
+
+- **Population and anchor ($T_0 = D_0$):** All APP registrants reaching **D30** (`register_time <= cutoff_dt - INTERVAL 30 DAY`), anchored at $D_0 = \text{register\_time}$.
+- **Borrower indicator (`is_borrower`):** `TRUE` if the user has at least one included non-rollover disbursed loan in $[D_0,\, D_0 + 180\text{ days})$; non-borrowers have `Observed value = 0`.
+- **Features (`audience_features`, zero-leakage at D30):**
+  - Attribution: `os`, `media_source`, train-only `audience_campaign_vocabulary` (`>= 500` training registrations) with Bayesian-smoothed SQL target encodings (`campaign_borrower_rate_te`, `campaign_cond_value_te`).
+  - First-30-day `user_events` (`event_time < D_0 + 30 days`): D1, D2–D7 and D8–D30 engagement counts, repeat applications and funnel step timings.
+  - First-21-day disbursed `orders` (`loan_time` in $[D_0,\, D_0 + 21\text{ days})$, leaving a 9-day buffer before D30 for T+7 order freeze): disbursement/rollover counts, loan and contract amounts, and Period-1 due amount `< D_0 + 30 days`.
+  - First-30-day `repayments` (`repay_time < D_0 + 30 days`, joined to visible `< D_0 + 21 days` orders): repayment count/amount, D30 net cashflow, repay-to-loan/due ratios, overdue amount, First Payment Default flag (`has_fpd_d30`), and full-payment indicator.
+- **Models (`audience_borrower_model`, `audience_value_model`):** Two-stage Hurdle BQML models (`tree_method = "HIST"`, default `LABEL_ENCODING`, L2 regularization, `early_stop` on `valid`) trained on chronological **70/15/15** (`train` / `valid` / `test`) split of mature registrants (`register_time <= cutoff_dt - INTERVAL 210 DAY`):
+  - `audience_borrower_model` (`BOOSTED_TREE_CLASSIFIER`, unweighted): predicts calibrated $P(\text{is\_borrower} = \text{TRUE} \mid X_{\text{D30}})$.
+  - `audience_value_model` (`BOOSTED_TREE_REGRESSOR`): fits mean-centered residuals (`clipped_observed_value - train_borrower_mean_clipped`) on `is_borrower = TRUE` rows (including both profitable and default outcomes); `train_borrower_mean_clipped` from `audience_priors` is added back at inference:
+
+$$
+\mathrm{pLTV}_{\text{D30}}
+= P(\text{is\_borrower} = \text{TRUE} \mid X_{\text{D30}})
+\times
+\mathbb{E}\!\left[\text{Observed value} \mid \text{is\_borrower} = \text{TRUE},\, X_{\text{D30}}\right]
 $$
 
 ## Dataform workflows
@@ -32,8 +60,9 @@ $$
 - **Environment (`workflow_settings.yaml`):** `defaultProject: uts-claude-sgp`, `defaultLocation: US`, `defaultDataset: dataform`, `defaultAssertionDataset: dataform_assertions`, with `vars.source_dataset: mrp_test`.
 - **Time handling:** Keep intermediate timestamps in WIB `DATETIME`. Each weekly run uses exclusive upper bound `cutoff_dt = DATETIME(DATE_TRUNC(CURRENT_DATE('Asia/Jakarta'), WEEK(MONDAY)))` (Monday `00:00:00` WIB). Use UTC `TIMESTAMP` (`CURRENT_TIMESTAMP()`) only for `updated_at`.
 - **Execution tags:**
-  - `weekly` (scheduled Monday after data sync): checks source freshness, deduplicates raw tables, builds D7 features, scores newly eligible users (`register_time <= cutoff_dt - INTERVAL 7 DAY`) into `user_pltv`, and refreshes `audience`.
-  - `train` (manual): computes mature labels (`register_time <= cutoff_dt - INTERVAL 210 DAY`), trains BQML `BOOSTED_TREE_REGRESSOR` (`pltv_model`) on the earliest 80% of mature registrants, and evaluates on the latest 20% holdout cohort.
+  - `train` (manual): deduplicates raw tables, builds mature 70/15/15 labels, train-only priors/vocabularies and features for both tracks, trains `pltv_model` and the D30 Hurdle models (`audience_borrower_model`, `audience_value_model`), and populates evaluation tables (`pltv_eval`, `pltv_eval_summary`, `audience_eval`, `audience_eval_summary`) covering decile calibration, calibration ratio, Signed Normalized Gini, Lorenz Gini, Top-10%/20% capture, Stage-1 ROC-AUC and MAE on `valid` (tuning) and `test` (untouched OOT evaluation).
+  - `weekly` (scheduled Monday after data sync): checks source freshness, deduplicates raw tables, refreshes `pltv_features` and `audience_features` using frozen trained vocabularies/priors, scores newly landed 24h-disbursed converters into `user_pltv`, and refreshes `audience`.
+  - Run `train` before running `weekly` on a new model version so frozen priors, vocabularies and models stay aligned.
 
 ### Data flow
 
@@ -41,15 +70,25 @@ $$
 flowchart TD
     raw["BigQuery raw tables"] --> fresh["Source freshness assertion (weekly)"]
     fresh --> facts["Deduplicated users, events, orders and repayments"]
-    facts -->|"First 7d users + user_events"| features["D7 features"]
-    facts -->|"Cohort age >= 210d"| labels["Mature D180 labels"]
-    features --> training["BQML pltv_model & evaluation (tag: train)"]
-    labels --> training
-    training -.->|"Approved model"| scoring["Weekly batch scoring (tag: weekly)"]
-    features --> scoring
-    scoring --> scores["user_pltv"]
-    facts -->|"registered_no_apply"| audiences["audience"]
-    scores -->|"high_pltv / low_pltv_exclude"| audiences
+
+    facts -->|"24h first-loan converters, age >= 210d"| plabels["pltv_labels (70/15/15)"]
+    plabels -->|"Train split only"| pmeta["pltv_priors & pltv_campaign_vocabulary"]
+    facts -->|"Features <= first_loan_time"| pfeat["pltv_features"]
+    pmeta --> pfeat
+    pfeat --> ptrain["pltv_model & pltv_eval* (tag: train)"]
+    plabels --> ptrain
+    ptrain -.->|"Approved model"| pscore["user_pltv (tag: weekly)"]
+    pfeat --> pscore
+
+    facts -->|"All registrants, age >= 210d"| alabels["audience_labels (70/15/15)"]
+    alabels -->|"Train split only"| ameta["audience_priors & audience_campaign_vocabulary"]
+    facts -->|"D30 events/repays + D21 orders"| afeat["audience_features"]
+    ameta --> afeat
+    afeat --> atrain["D30 Hurdle models & audience_eval* (tag: train)"]
+    alabels --> atrain
+    atrain -.->|"Approved models"| aud["audience (tag: weekly)"]
+    afeat --> aud
+    facts -->|"registered_no_apply (D7-D30)"| aud
 ```
 
 ### Dataform folders
@@ -58,7 +97,8 @@ flowchart TD
 | --- | --- |
 | `sources/` | Declare `users`, `user_events`, `orders` and `repayments` in `vars.source_dataset`, plus the weekly source freshness assertion. |
 | `intermediate/` | Deduplicate the four append-only raw tables by primary key (`QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY time_col DESC) = 1`). |
-| `ml/` | Build D7 features per `uid`, and (`train` tag) mature D180 labels, `pltv_model` and holdout evaluation. |
+| `ml/pltv/` | Conversion pLTV track: `pltv_labels`, `pltv_priors`, `pltv_campaign_vocabulary`, `pltv_features`, `pltv_model`, `pltv_eval` and `pltv_eval_summary`. |
+| `ml/audience/` | D30 Hurdle audience track: `audience_labels`, `audience_priors`, `audience_campaign_vocabulary`, `audience_features`, `audience_borrower_model`, `audience_value_model`, `audience_eval` and `audience_eval_summary`. |
 | `outputs/` | Populate `user_pltv` and `audience` (`weekly` tag). |
 
 Configure row-level checks via `assertions: { uniqueKey: [...], nonNull: [...] }` in SQLX `config` blocks.
@@ -70,14 +110,14 @@ All fields listed for a table are non-null.
 | Field | `user_pltv` | `audience` | Meaning |
 | --- | --- | --- | --- |
 | `uid` | `INT64` | `INT64` | UATAS user ID from `users.uid`. |
-| `pltv` | `NUMERIC` | | Predicted 180-day net value in IDR (`CAST(ROUND(pred, 2) AS NUMERIC)`). Zero and negative values are valid. |
+| `pltv` | `NUMERIC` | | Predicted 180-day net value in IDR at `first_loan_time` (`CAST(ROUND(pred, 2) AS NUMERIC)`). Zero and negative values are valid in the raw table (floor at `0` if required by ad upload). |
 | `segment` | | `STRING` | Audience code (`high_pltv`, `low_pltv_exclude`, `registered_no_apply`). |
 | `updated_at` | `TIMESTAMP` | `TIMESTAMP` | Row write timestamp (`CURRENT_TIMESTAMP()`). |
 
-- **`user_pltv` (`type: "incremental"`, `uniqueKey: ["uid"]`):** One immutable row per `uid`. Weekly runs insert only newly eligible users (`register_time <= cutoff_dt - INTERVAL 7 DAY` and `uid` not yet in `user_pltv`), so `updated_at` marks the batch when each user was scored.
+- **`user_pltv` (`type: "incremental"`, `uniqueKey: ["uid"]`):** One immutable row per eligible 24h-disbursed `uid`. Weekly runs insert newly synced converters (`uid` not yet in `user_pltv`); the same model and feature spec can be invoked online at `first_loan_time` once real-time data sync is enabled.
 - **`audience` (`type: "table"`):** One row per `(segment, uid)` for the latest weekly snapshot, full-refreshed each Monday as of `cutoff_dt`:
-  - `high_pltv`: Users in `user_pltv` with `pltv > 0` and in the top 20% by `pltv`.
-  - `low_pltv_exclude`: Users in `user_pltv` in the bottom 20% by `pltv`.
+  - `high_pltv`: D30-scored registrants (`audience_features`) with predicted D180 net value `> 0` and in the top 20% by predicted D30 score.
+  - `low_pltv_exclude`: D30-scored registrants in the bottom 20% by predicted D30 score (isolating high-risk early-default borrowers).
   - `registered_no_apply`: Users with `register_time` in `[cutoff_dt - INTERVAL 30 DAY, cutoff_dt - INTERVAL 7 DAY)` and zero `apply` events before `cutoff_dt`.
 
 ## Sources
@@ -86,9 +126,9 @@ All fields listed for a table are non-null.
 | --- | --- | --- |
 | `users` | `uid` | APP registrations from `2026-01-01`, OS and AppsFlyer attribution (`install_time` can be `NULL`). |
 | `user_events` | `event_no` | Post-registration `register`, `login`, `ocr`, `bind_card` and `apply` events, synced weekly. |
-| `orders` | `order_no` | T+7 frozen application snapshot (`is_disbursed`, `is_rollover`, `loan_time`, `loan_amount`, `repayment_plan`; no `apply_time`). |
+| `orders` | `order_no` | T+7 frozen application snapshot (`is_disbursed`, `is_rollover`, `loan_time`, `loan_amount`, `total_repay_amount`, `repayment_plan`; no `apply_time`). |
 | `repayments` | `repay_no` | Successful payments (`repay_amount`, `repay_time`), linked to borrower `orders.uid` via `order_no`. |
 
 ## Pre-release checks with CashCash
 
-Confirm production GCP project/dataset, region (`US` vs. `asia-southeast2`), and the open items in [DATA_DICTIONARY.md](./DATA_DICTIONARY.md) (2026+ incremental scope, `ocr`/`bind_card` split, `is_rollover`) before switching `workflow_settings.yaml` to production.
+Confirm production GCP project/dataset, region (`US` vs. `asia-southeast2`), real-time inference integration fields (availability of `loan_amount` / credit limit and optional anonymized risk tier at approval/disbursement), and the open items in [DATA_DICTIONARY.md](./DATA_DICTIONARY.md) before switching `workflow_settings.yaml` to production.

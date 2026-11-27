@@ -1,0 +1,253 @@
+config {
+  type: "table",
+  tags: ["weekly", "train"],
+  description: "Zero-leakage D30 features for all APP registrants reaching D30: attribution, train-only campaign target encodings, D30 events, D21 disbursed orders (9-day T+7 sync buffer) and D30 repayments/FPD.",
+  assertions: {
+    uniqueKey: ["uid"],
+    nonNull: [
+      "uid",
+      "register_time",
+      "os",
+      "media_source",
+      "campaign",
+      "campaign_borrower_rate_te",
+      "campaign_cond_value_te",
+      "has_install_time",
+      "has_ocr_d30",
+      "has_bind_card_d30",
+      "has_apply_d30",
+      "has_repeat_apply_d30",
+      "has_disb_d21",
+      "loan_amt_d21",
+      "repay_amt_d30",
+      "has_fpd_d30"
+    ]
+  }
+}
+
+WITH eligible_users AS (
+  SELECT
+    u.uid,
+    u.install_time,
+    u.register_time,
+    COALESCE(LOWER(u.os), "unknown") AS os,
+    COALESCE(u.media_source, "unattributed") AS media_source,
+    CASE
+      WHEN u.campaign IS NULL THEN "unattributed"
+      WHEN v_exact.campaign IS NOT NULL THEN v_exact.campaign
+      ELSE "other_campaign"
+    END AS campaign
+  FROM ${ref("stg_users")} AS u
+  LEFT JOIN ${ref("audience_campaign_vocabulary")} AS v_exact
+    ON u.campaign = v_exact.campaign
+    AND v_exact.campaign NOT IN ("unattributed", "other_campaign")
+  WHERE u.register_time <= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.AUDIENCE_FEATURE_DAYS} DAY)
+),
+users_with_te AS (
+  SELECT
+    u.*,
+    COALESCE(v.campaign_borrower_rate_te, p.train_borrower_rate) AS campaign_borrower_rate_te,
+    COALESCE(v.campaign_cond_value_te, p.train_borrower_mean_te_base) AS campaign_cond_value_te
+  FROM eligible_users AS u
+  LEFT JOIN ${ref("audience_campaign_vocabulary")} AS v
+    ON u.campaign = v.campaign
+  CROSS JOIN ${ref("audience_priors")} AS p
+),
+ev_agg AS (
+  SELECT
+    u.uid,
+    COALESCE(MAX(IF(e.event_name = "ocr", 1, 0)), 0) AS has_ocr_d30,
+    COALESCE(MAX(IF(e.event_name = "bind_card", 1, 0)), 0) AS has_bind_card_d30,
+    COALESCE(MAX(IF(e.event_name = "apply", 1, 0)), 0) AS has_apply_d30,
+    COUNTIF(e.event_name = "login") AS login_cnt_d30,
+    COUNTIF(
+      e.event_name = "login"
+      AND e.event_time < DATETIME_ADD(u.register_time, INTERVAL 1 DAY)
+    ) AS login_cnt_d1,
+    COUNTIF(
+      e.event_name = "login"
+      AND e.event_time >= DATETIME_ADD(u.register_time, INTERVAL 1 DAY)
+      AND e.event_time < DATETIME_ADD(u.register_time, INTERVAL 7 DAY)
+    ) AS login_cnt_d2_d7,
+    COUNTIF(
+      e.event_name = "login"
+      AND e.event_time >= DATETIME_ADD(u.register_time, INTERVAL 7 DAY)
+    ) AS login_cnt_d8_d30,
+    COUNTIF(e.event_name = "apply") AS apply_cnt_d30,
+    COUNTIF(
+      e.event_name = "apply"
+      AND e.event_time < DATETIME_ADD(u.register_time, INTERVAL 1 DAY)
+    ) AS apply_cnt_d1,
+    COUNTIF(
+      e.event_name = "apply"
+      AND e.event_time >= DATETIME_ADD(u.register_time, INTERVAL 1 DAY)
+      AND e.event_time < DATETIME_ADD(u.register_time, INTERVAL 7 DAY)
+    ) AS apply_cnt_d2_d7,
+    COUNTIF(
+      e.event_name = "apply"
+      AND e.event_time >= DATETIME_ADD(u.register_time, INTERVAL 7 DAY)
+    ) AS apply_cnt_d8_d30,
+    COUNT(e.event_no) AS total_events_d30,
+    COUNT(DISTINCT DATE(e.event_time)) AS active_days_d30,
+    MIN(IF(e.event_name = "ocr", e.event_time, NULL)) AS first_ocr_time,
+    MIN(IF(e.event_name = "bind_card", e.event_time, NULL)) AS first_bind_card_time,
+    MIN(IF(e.event_name = "apply", e.event_time, NULL)) AS first_apply_time,
+    MAX(e.event_time) AS last_event_time
+  FROM users_with_te AS u
+  LEFT JOIN ${ref("stg_user_events")} AS e
+    ON u.uid = e.uid
+    AND e.event_time < DATETIME_ADD(u.register_time, INTERVAL ${constants.AUDIENCE_FEATURE_DAYS} DAY)
+  GROUP BY u.uid
+),
+visible_orders AS (
+  SELECT
+    o.order_no,
+    o.uid,
+    u.register_time,
+    o.is_rollover,
+    o.num_loan,
+    o.loan_time,
+    CAST(o.loan_amount AS FLOAT64) AS loan_amount,
+    CAST(o.total_repay_amount AS FLOAT64) AS total_repay_amount,
+    COALESCE((
+      SELECT SUM(CAST(JSON_VALUE(p, "$.amount") AS FLOAT64))
+      FROM UNNEST(JSON_QUERY_ARRAY(o.repayment_plan)) AS p
+      WHERE PARSE_DATETIME("%Y-%m-%d %H:%M:%S", JSON_VALUE(p, "$.due_time"))
+        < DATETIME_ADD(u.register_time, INTERVAL ${constants.AUDIENCE_FEATURE_DAYS} DAY)
+    ), 0.0) AS due_amt_d30
+  FROM ${ref("stg_orders")} AS o
+  INNER JOIN users_with_te AS u
+    USING (uid)
+  WHERE o.is_disbursed = TRUE
+    AND o.loan_time >= u.register_time
+    AND o.loan_time < DATETIME_ADD(u.register_time, INTERVAL ${constants.AUDIENCE_ORDER_DAYS} DAY)
+),
+repay_by_order AS (
+  SELECT
+    r.order_no,
+    COUNT(*) AS repay_cnt,
+    SUM(CAST(r.repay_amount AS FLOAT64)) AS repay_amt
+  FROM ${ref("stg_repayments")} AS r
+  INNER JOIN visible_orders AS vo
+    USING (order_no)
+  WHERE r.repay_time < DATETIME_ADD(vo.register_time, INTERVAL ${constants.AUDIENCE_FEATURE_DAYS} DAY)
+  GROUP BY r.order_no
+),
+ord_agg AS (
+  SELECT
+    vo.uid,
+    MAX(IF(NOT vo.is_rollover, 1, 0)) AS has_disb_d21,
+    COUNTIF(NOT vo.is_rollover) AS disb_cnt_d21,
+    SUM(IF(NOT vo.is_rollover, vo.loan_amount, 0.0)) AS loan_amt_d21,
+    SUM(IF(NOT vo.is_rollover, vo.total_repay_amount, 0.0)) AS contract_repay_amt_d21,
+    MAX(COALESCE(vo.num_loan, 0)) AS max_num_loan_d21,
+    MIN(
+      IF(
+        NOT vo.is_rollover,
+        GREATEST(DATETIME_DIFF(vo.loan_time, vo.register_time, MINUTE) / 60.0, 0.0),
+        NULL
+      )
+    ) AS hours_to_first_loan_d21,
+    MAX(IF(vo.is_rollover, 1, 0)) AS has_rollover_d21,
+    COUNTIF(vo.is_rollover) AS rollover_cnt_d21,
+    SUM(IF(NOT vo.is_rollover, vo.due_amt_d30, 0.0)) AS due_amt_d30,
+    SUM(COALESCE(ro.repay_cnt, 0)) AS repay_cnt_d30,
+    SUM(COALESCE(ro.repay_amt, 0.0)) AS repay_amt_d30
+  FROM visible_orders AS vo
+  LEFT JOIN repay_by_order AS ro
+    USING (order_no)
+  GROUP BY vo.uid
+)
+SELECT
+  u.uid,
+  u.register_time,
+  u.os,
+  u.media_source,
+  u.campaign,
+  u.campaign_borrower_rate_te,
+  u.campaign_cond_value_te,
+  IF(u.install_time IS NOT NULL, 1, 0) AS has_install_time,
+  IF(
+    u.install_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(u.register_time, u.install_time, MINUTE) / 60.0, 0.0),
+    NULL
+  ) AS install_to_reg_hours,
+  EXTRACT(HOUR FROM u.register_time) AS reg_hour_wib,
+  EXTRACT(DAYOFWEEK FROM u.register_time) AS reg_dayofweek_wib,
+  ev.has_ocr_d30,
+  ev.has_bind_card_d30,
+  ev.has_apply_d30,
+  IF(ev.apply_cnt_d30 >= 2, 1, 0) AS has_repeat_apply_d30,
+  ev.login_cnt_d30,
+  ev.login_cnt_d1,
+  ev.login_cnt_d2_d7,
+  ev.login_cnt_d8_d30,
+  ev.apply_cnt_d30,
+  ev.apply_cnt_d1,
+  ev.apply_cnt_d2_d7,
+  ev.apply_cnt_d8_d30,
+  ev.total_events_d30,
+  ev.active_days_d30,
+  IF(
+    ev.last_event_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(ev.last_event_time, u.register_time, MINUTE) / 60.0, 0.0),
+    NULL
+  ) AS hours_to_last_event_d30,
+  IF(
+    ev.first_ocr_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(ev.first_ocr_time, u.register_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_to_ocr,
+  IF(
+    ev.first_bind_card_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(ev.first_bind_card_time, u.register_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_to_bind_card,
+  IF(
+    ev.first_apply_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(ev.first_apply_time, u.register_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_to_first_apply,
+  IF(
+    ev.first_ocr_time IS NOT NULL AND ev.first_bind_card_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(ev.first_bind_card_time, ev.first_ocr_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_ocr_to_bind_card,
+  IF(
+    ev.first_bind_card_time IS NOT NULL AND ev.first_apply_time IS NOT NULL,
+    GREATEST(DATETIME_DIFF(ev.first_apply_time, ev.first_bind_card_time, SECOND) / 60.0, 0.0),
+    NULL
+  ) AS mins_bind_to_apply,
+  COALESCE(o.has_disb_d21, 0) AS has_disb_d21,
+  COALESCE(o.disb_cnt_d21, 0) AS disb_cnt_d21,
+  COALESCE(o.loan_amt_d21, 0.0) AS loan_amt_d21,
+  COALESCE(o.contract_repay_amt_d21, 0.0) AS contract_repay_amt_d21,
+  COALESCE(o.max_num_loan_d21, 0) AS max_num_loan_d21,
+  o.hours_to_first_loan_d21,
+  COALESCE(o.has_rollover_d21, 0) AS has_rollover_d21,
+  COALESCE(o.rollover_cnt_d21, 0) AS rollover_cnt_d21,
+  COALESCE(o.due_amt_d30, 0.0) AS due_amt_d30,
+  IF(COALESCE(o.due_amt_d30, 0.0) > 0, 1, 0) AS has_due_by_d30,
+  COALESCE(o.repay_cnt_d30, 0) AS repay_cnt_d30,
+  COALESCE(o.repay_amt_d30, 0.0) AS repay_amt_d30,
+  COALESCE(o.repay_amt_d30, 0.0) - COALESCE(o.loan_amt_d21, 0.0) AS net_cashflow_d30,
+  SAFE_DIVIDE(COALESCE(o.repay_amt_d30, 0.0), NULLIF(COALESCE(o.loan_amt_d21, 0.0), 0.0)) AS repay_to_loan_ratio_d30,
+  SAFE_DIVIDE(COALESCE(o.repay_amt_d30, 0.0), NULLIF(COALESCE(o.due_amt_d30, 0.0), 0.0)) AS repay_to_due_ratio_d30,
+  GREATEST(COALESCE(o.due_amt_d30, 0.0) - COALESCE(o.repay_amt_d30, 0.0), 0.0) AS overdue_amt_d30,
+  IF(
+    COALESCE(o.due_amt_d30, 0.0) > 0
+    AND COALESCE(o.repay_amt_d30, 0.0) < COALESCE(o.due_amt_d30, 0.0) * 0.90,
+    1,
+    0
+  ) AS has_fpd_d30,
+  IF(
+    COALESCE(o.contract_repay_amt_d21, 0.0) > 0
+    AND COALESCE(o.repay_amt_d30, 0.0) >= COALESCE(o.contract_repay_amt_d21, 0.0) * 0.95,
+    1,
+    0
+  ) AS is_fully_paid_d30
+FROM users_with_te AS u
+INNER JOIN ev_agg AS ev
+  USING (uid)
+LEFT JOIN ord_agg AS o
+  USING (uid)

@@ -1,0 +1,110 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Summary evaluation metrics (Signed Normalized Gini, Lorenz Gini, Top-20% capture, calibration ratio, R2 and MAE) for conversion pLTV on valid and test splits.",
+  assertions: {
+    uniqueKey: ["split"],
+    nonNull: ["split", "users_cnt", "signed_normalized_gini"]
+  }
+}
+
+WITH eval_features AS (
+  SELECT
+    f.* EXCEPT (first_loan_time)
+  FROM ${ref("pltv_features")} AS f
+  INNER JOIN ${ref("pltv_labels")} AS l
+    USING (uid)
+  WHERE l.split IN ("valid", "test")
+),
+preds AS (
+  SELECT
+    v.uid,
+    v.predicted_centered_observed_value + p.train_mean_clipped AS pred_pltv
+  FROM ML.PREDICT(
+    MODEL ${ref("pltv_model")},
+    (SELECT * FROM eval_features)
+  ) AS v
+  CROSS JOIN ${ref("pltv_priors")} AS p
+),
+scored AS (
+  SELECT
+    l.split,
+    l.uid,
+    pr.pred_pltv,
+    CAST(l.observed_value AS FLOAT64) AS actual_value,
+    COUNT(*) OVER (PARTITION BY l.split) AS split_n,
+    AVG(CAST(l.observed_value AS FLOAT64)) OVER (PARTITION BY l.split) AS split_mean_actual,
+    NTILE(10) OVER (
+      PARTITION BY l.split
+      ORDER BY pr.pred_pltv DESC, l.uid ASC
+    ) AS score_decile
+  FROM ${ref("pltv_labels")} AS l
+  INNER JOIN preds AS pr
+    USING (uid)
+  WHERE l.split IN ("valid", "test")
+),
+ranked AS (
+  SELECT
+    *,
+    (
+      RANK() OVER (PARTITION BY split ORDER BY pred_pltv ASC)
+      + (split_n + 1 - RANK() OVER (PARTITION BY split ORDER BY pred_pltv DESC))
+    ) / 2.0 AS mid_rank_pred,
+    (
+      RANK() OVER (PARTITION BY split ORDER BY actual_value ASC)
+      + (split_n + 1 - RANK() OVER (PARTITION BY split ORDER BY actual_value DESC))
+    ) / 2.0 AS mid_rank_actual
+  FROM scored
+)
+SELECT
+  r.split,
+  COUNT(*) AS users_cnt,
+  ROUND(AVG(r.pred_pltv), 2) AS avg_predicted_pltv,
+  ROUND(AVG(r.actual_value), 2) AS avg_actual_value,
+  ROUND(SAFE_DIVIDE(SUM(r.pred_pltv), SUM(r.actual_value)), 4) AS overall_calibration_ratio,
+  ROUND(CORR(r.pred_pltv, r.actual_value), 4) AS pearson_r,
+  ROUND(
+    1.0 - SAFE_DIVIDE(
+      SUM(POW(r.actual_value - r.pred_pltv, 2)),
+      SUM(POW(r.actual_value - r.split_mean_actual, 2))
+    ),
+    4
+  ) AS r2_score,
+  ROUND(
+    SAFE_DIVIDE(
+      SUM((2.0 * r.mid_rank_pred - r.split_n - 1.0) * r.actual_value),
+      SUM((2.0 * r.mid_rank_actual - r.split_n - 1.0) * r.actual_value)
+    ),
+    4
+  ) AS signed_normalized_gini,
+  ROUND(
+    SAFE_DIVIDE(
+      SUM((2.0 * r.mid_rank_pred - r.split_n - 1.0) * r.actual_value),
+      ANY_VALUE(r.split_n) * SUM(r.actual_value)
+    ),
+    4
+  ) AS lorenz_gini,
+  ROUND(
+    SAFE_DIVIDE(SUM(IF(r.score_decile = 1, r.actual_value, 0.0)), SUM(r.actual_value)),
+    4
+  ) AS top10_value_capture,
+  ROUND(
+    SAFE_DIVIDE(SUM(IF(r.score_decile <= 2, r.actual_value, 0.0)), SUM(r.actual_value)),
+    4
+  ) AS top20_value_capture,
+  ROUND(AVG(IF(r.score_decile = 1, r.actual_value, NULL)), 2) AS d1_avg_actual,
+  ROUND(AVG(IF(r.score_decile = 10, r.actual_value, NULL)), 2) AS d10_avg_actual,
+  ROUND(
+    SAFE_DIVIDE(
+      AVG(IF(r.score_decile = 1, r.actual_value, NULL)),
+      AVG(IF(r.score_decile = 10, r.actual_value, NULL))
+    ),
+    2
+  ) AS decile1_to_decile10_lift,
+  ROUND(AVG(ABS(r.actual_value - r.pred_pltv)), 2) AS overall_model_mae,
+  ROUND(AVG(ABS(r.actual_value - p.train_mean_raw)), 2) AS overall_baseline_mae,
+  ROUND(SQRT(AVG(POW(r.actual_value - r.pred_pltv, 2))), 2) AS overall_rmse
+FROM ranked AS r
+CROSS JOIN ${ref("pltv_priors")} AS p
+GROUP BY r.split
+ORDER BY r.split

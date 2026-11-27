@@ -1,0 +1,23 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Single-row training split priors for the conversion pLTV track (used for residual centering, smoothed campaign target encoding and evaluation baselines).",
+  assertions: {
+    nonNull: [
+      "train_mean_raw",
+      "train_mean_clipped",
+      "train_mean_te_base"
+    ]
+  }
+}
+
+SELECT
+  AVG(CAST(observed_value AS FLOAT64)) AS train_mean_raw,
+  AVG(
+    LEAST(GREATEST(CAST(observed_value AS FLOAT64), -15000000.0), 60000000.0)
+  ) AS train_mean_clipped,
+  AVG(
+    LEAST(GREATEST(CAST(observed_value AS FLOAT64), -10000000.0), 20000000.0)
+  ) AS train_mean_te_base
+FROM ${ref("pltv_labels")}
+WHERE split = "train"

@@ -3,23 +3,25 @@ config {
   uniqueKey: ["uid"],
   tags: ["weekly"],
   dependencies: ["source_freshness"],
-  description: "Immutable 180-day pLTV score per user, inserting newly eligible D7 registrants each Monday.",
+  description: "Immutable 180-day conversion pLTV score per 24h-disbursed new APP user, scored using features strictly available at first_loan_time.",
   assertions: {
     uniqueKey: ["uid"],
     nonNull: ["uid", "pltv", "updated_at"]
   }
 }
 
+WITH target_features AS (
+  SELECT
+    f.* EXCEPT (first_loan_time)
+  FROM ${ref("pltv_features")} AS f
+  ${when(incremental(), `LEFT JOIN ${self()} AS existing USING (uid) WHERE existing.uid IS NULL`)}
+)
 SELECT
-  uid,
-  CAST(ROUND(predicted_observed_value, 2) AS NUMERIC) AS pltv,
+  v.uid,
+  CAST(ROUND(v.predicted_centered_observed_value + p.train_mean_clipped, 2) AS NUMERIC) AS pltv,
   CURRENT_TIMESTAMP() AS updated_at
 FROM ML.PREDICT(
   MODEL ${ref("pltv_model")},
-  (
-    SELECT
-      f.* EXCEPT (register_time)
-    FROM ${ref("user_features")} AS f
-    ${when(incremental(), `LEFT JOIN ${self()} AS existing USING (uid) WHERE existing.uid IS NULL`)}
-  )
-)
+  (SELECT * FROM target_features)
+) AS v
+CROSS JOIN ${ref("pltv_priors")} AS p

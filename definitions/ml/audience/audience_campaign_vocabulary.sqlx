@@ -1,0 +1,52 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Train-only campaign vocabulary (>= 500 registrations) with Bayesian-smoothed SQL target encodings for borrower rate and conditional borrower value.",
+  assertions: {
+    uniqueKey: ["campaign"],
+    nonNull: ["campaign", "campaign_borrower_rate_te", "campaign_cond_value_te"]
+  }
+}
+
+WITH train_users AS (
+  SELECT
+    COALESCE(u.campaign, "unattributed") AS raw_campaign,
+    l.is_borrower,
+    LEAST(GREATEST(CAST(l.observed_value AS FLOAT64), -10000000.0), 20000000.0) AS te_value
+  FROM ${ref("stg_users")} AS u
+  INNER JOIN ${ref("audience_labels")} AS l
+    USING (uid)
+  WHERE l.split = "train"
+),
+kept_campaigns AS (
+  SELECT
+    raw_campaign AS campaign
+  FROM train_users
+  WHERE raw_campaign != "unattributed"
+  GROUP BY raw_campaign
+  HAVING COUNT(*) >= 500
+),
+bucketed AS (
+  SELECT
+    CASE
+      WHEN t.raw_campaign = "unattributed" THEN "unattributed"
+      WHEN k.campaign IS NULL THEN "other_campaign"
+      ELSE t.raw_campaign
+    END AS campaign,
+    t.is_borrower,
+    t.te_value
+  FROM train_users AS t
+  LEFT JOIN kept_campaigns AS k
+    ON t.raw_campaign = k.campaign
+)
+SELECT
+  b.campaign,
+  COUNT(*) AS train_users_cnt,
+  COUNTIF(b.is_borrower) AS train_borrowers_cnt,
+  (COUNTIF(b.is_borrower) + 200.0 * ANY_VALUE(p.train_borrower_rate))
+    / (COUNT(*) + 200.0) AS campaign_borrower_rate_te,
+  (SUM(IF(b.is_borrower, b.te_value, 0.0)) + 300.0 * ANY_VALUE(p.train_borrower_mean_te_base))
+    / (COUNTIF(b.is_borrower) + 300.0) AS campaign_cond_value_te
+FROM bucketed AS b
+CROSS JOIN ${ref("audience_priors")} AS p
+GROUP BY b.campaign

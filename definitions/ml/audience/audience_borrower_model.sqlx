@@ -1,0 +1,33 @@
+config {
+  type: "operations",
+  hasOutput: true,
+  tags: ["train"],
+  description: "Stage 1 D30 Hurdle classifier predicting calibrated 180-day borrower probability P(is_borrower = TRUE | X_D30) for Customer Match audience segmentation."
+}
+
+CREATE OR REPLACE MODEL ${self()}
+OPTIONS (
+  model_type = "BOOSTED_TREE_CLASSIFIER",
+  tree_method = "HIST",
+  max_iterations = 100,
+  learn_rate = 0.08,
+  early_stop = TRUE,
+  min_rel_progress = 0.0001,
+  max_tree_depth = 6,
+  min_tree_child_weight = 15,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  l2_reg = 10.0,
+  auto_class_weights = FALSE,
+  input_label_cols = ["is_borrower"],
+  data_split_method = "CUSTOM",
+  data_split_col = "is_valid"
+) AS
+SELECT
+  l.is_borrower,
+  l.split = "valid" AS is_valid,
+  f.* EXCEPT (uid, register_time)
+FROM ${ref("audience_labels")} AS l
+INNER JOIN ${ref("audience_features")} AS f
+  USING (uid)
+WHERE l.split IN ("train", "valid")
