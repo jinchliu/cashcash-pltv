@@ -90,7 +90,9 @@ flowchart TD
     alabels --> atrain
     atrain -.->|"Approved models"| aud["audience (tag: weekly)"]
     afeat --> aud
-    facts -->|"registered_no_apply (D7-D30)"| aud
+    facts -->|"Overdue flag & lifetime net cashflow"| repst["user_repayment_status (tag: weekly)"]
+    repst --> aud
+    facts -->|"Funnel-stage rule segments"| aud
 ```
 
 ### Dataform folders
@@ -98,10 +100,10 @@ flowchart TD
 | Folder under `definitions/` | MVP responsibility |
 | --- | --- |
 | `sources/` | Declare `users`, `user_events`, `orders` and `repayments` in `vars.source_dataset`, plus the weekly source freshness assertion. |
-| `intermediate/` | Deduplicate the four append-only raw tables by primary key (`QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY time_col DESC) = 1`). |
+| `intermediate/` | Deduplicate the four append-only raw tables by primary key (`QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY time_col DESC) = 1`), plus `user_repayment_status` (per-borrower overdue flag and lifetime net cashflow as of `cutoff_dt`). |
 | `ml/pltv/` | Conversion pLTV track: `pltv_labels`, `pltv_priors`, `pltv_campaign_vocabulary`, `pltv_features`, `pltv_model`, `pltv_calibration`, `pltv_eval` and `pltv_eval_summary`. |
 | `ml/audience/` | D30 Hurdle audience track: `audience_labels`, `audience_priors`, `audience_campaign_vocabulary`, `audience_features`, `audience_borrower_model`, `audience_value_model`, `audience_eval` and `audience_eval_summary`. |
-| `outputs/` | Populate `user_pltv` and `audience` (`weekly` tag). |
+| `outputs/` | Populate `user_pltv` and `audience` (`weekly` tag), plus the `audience_segment_sizes` assertion. |
 
 Configure row-level checks via `assertions: { uniqueKey: [...], nonNull: [...] }` in SQLX `config` blocks.
 
@@ -113,14 +115,20 @@ All fields listed for a table are non-null.
 | --- | --- | --- | --- |
 | `uid` | `INT64` | `INT64` | UATAS user ID from `users.uid`. |
 | `pltv` | `NUMERIC` | | Predicted 180-day net value in IDR at `first_loan_time` (`CAST(ROUND(pred, 2) AS NUMERIC)`). Zero and negative values are valid in the raw table (floor at `0` if required by ad upload). |
-| `segment` | | `STRING` | Audience code (`high_pltv`, `low_pltv_exclude`, `registered_no_apply`). |
+| `segment` | | `STRING` | Audience code (`high_pltv`, `low_pltv_exclude`, `applied_not_disbursed`, `bind_card_no_apply`, `registered_no_apply`). |
+| `basis` | | `STRING` | How the segment was assigned: `model` (D30 Hurdle score), `realized` (actual repayment status) or `rule` (funnel stage). |
 | `updated_at` | `TIMESTAMP` | `TIMESTAMP` | Row write timestamp (`CURRENT_TIMESTAMP()`). |
 
 - **`user_pltv` (`type: "incremental"`, `uniqueKey: ["uid"]`):** One immutable row per eligible 24h-disbursed `uid`. Weekly runs insert newly synced converters (`uid` not yet in `user_pltv`); the same model and feature spec can be invoked online at `first_loan_time` once real-time data sync is enabled.
-- **`audience` (`type: "table"`):** One row per `(segment, uid)` for the latest weekly snapshot, full-refreshed each Monday as of `cutoff_dt`:
-  - `high_pltv`: D30-scored registrants (`audience_features`) with predicted D180 net value `> 0` and in the top 10% by predicted D30 score.
-  - `low_pltv_exclude`: D30-scored registrants with predicted D180 net value `< 0` (isolating high-risk early-default borrowers).
-  - `registered_no_apply`: Users with `register_time` in `[cutoff_dt - INTERVAL 30 DAY, cutoff_dt - INTERVAL 7 DAY)` and zero `apply` events before `cutoff_dt`.
+- **`audience` (`type: "table"`, `uniqueKey: ["uid"]`):** One segment per `uid` for the latest weekly snapshot, full-refreshed each Monday as of `cutoff_dt`. D30 model scores are used only for the **scoring window** (`register_time` in `[cutoff_dt - 90 DAY, cutoff_dt - 30 DAY]`), so scores stay fresh and out-of-sample. A user matching several segments keeps the first by priority:
+  1. `low_pltv_exclude`: currently overdue users of any age (`basis = realized`), or scoring-window users with predicted D30 pLTV `< 0` (`basis = model`).
+  2. `high_pltv`: scoring-window users disbursed within D21 (`has_disb_d21 = 1`) with predicted D30 pLTV `> 0` (`basis = model`), or users registered before the scoring window whose lifetime repayments exceed lifetime disbursements (`basis = realized`). The D21-disbursed condition replaces a fixed top-N% cut: the score distribution splits sharply between early borrowers and non-borrowers, and that split moves with each cohort's disbursement rate.
+  3. `applied_not_disbursed`: at least one `apply` event older than 7 days (T+7 order outcome known) and no disbursed order. Use (exclude vs. re-engage) pending CashCash confirmation of whether these are mostly risk rejections.
+  4. `bind_card_no_apply`: `register_time` in `[cutoff_dt - 90 DAY, cutoff_dt - 7 DAY)`, bound a card, zero `apply` events.
+  5. `registered_no_apply`: `register_time` in `[cutoff_dt - 30 DAY, cutoff_dt - 7 DAY)`, no card bound, zero `apply` events.
+- **`user_repayment_status` (`type: "table"`, `weekly`):** An order is overdue when installments due before `cutoff_dt - 7 DAY` are less than 90% repaid. The 7-day grace also covers the T+7 order lag, so rollovers created near a due date have landed. A rollover parent's frozen `repayment_plan` still lists the superseded schedule, so parents are skipped: each rollover is linked to the same-`uid` order with the closest `total_repay_amount` (within 10%, since rollover fees can shift it) whose first due date is within 7 days of the rollover `loan_time`.
+- **`audience_segment_sizes` (assertion, `weekly`):** Fails if any segment is empty or model-based `high_pltv` falls outside 2%–15% of the scoring window.
+- **Data Manager:** Configure one Customer Match list per `segment` (e.g. a filtered view per segment), and make sure each sync replaces list membership so users who leave a segment are removed.
 
 ## Sources
 

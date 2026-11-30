@@ -1,0 +1,45 @@
+config {
+  type: "assertion",
+  tags: ["weekly"],
+  description: "Fails when any audience segment is empty or when the model-based high_pltv share of the D30-D90 scoring window falls outside the expected 2%-15% band (signals data or model drift)."
+}
+
+WITH scored_window AS (
+  SELECT
+    COUNT(*) AS scored_cnt
+  FROM ${ref("audience_features")}
+  WHERE register_time >= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.AUDIENCE_SCORE_MAX_DAYS} DAY)
+),
+expected_segments AS (
+  SELECT segment
+  FROM UNNEST([
+    "low_pltv_exclude",
+    "high_pltv",
+    "applied_not_disbursed",
+    "bind_card_no_apply",
+    "registered_no_apply"
+  ]) AS segment
+),
+segment_counts AS (
+  SELECT
+    es.segment,
+    COUNT(a.uid) AS users_cnt,
+    COUNTIF(a.basis = "model") AS model_users_cnt
+  FROM expected_segments AS es
+  LEFT JOIN ${ref("audience")} AS a
+    USING (segment)
+  GROUP BY es.segment
+)
+SELECT
+  c.segment,
+  c.users_cnt,
+  c.model_users_cnt,
+  w.scored_cnt,
+  SAFE_DIVIDE(c.model_users_cnt, w.scored_cnt) AS model_share
+FROM segment_counts AS c
+CROSS JOIN scored_window AS w
+WHERE c.users_cnt = 0
+  OR (
+    c.segment = "high_pltv"
+    AND COALESCE(SAFE_DIVIDE(c.model_users_cnt, w.scored_cnt), 0) NOT BETWEEN 0.02 AND 0.15
+  )

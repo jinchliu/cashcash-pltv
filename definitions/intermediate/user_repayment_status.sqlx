@@ -1,0 +1,105 @@
+config {
+  type: "table",
+  tags: ["weekly"],
+  description: "Per-borrower repayment status as of cutoff_dt: lifetime net cashflow and current overdue flag (rollover-superseded orders excluded from overdue checks).",
+  assertions: {
+    uniqueKey: ["uid"],
+    nonNull: [
+      "uid",
+      "loan_amt_to_date",
+      "repay_amt_to_date",
+      "net_cashflow_to_date",
+      "due_amt_to_date",
+      "overdue_amt",
+      "overdue_orders_cnt",
+      "is_overdue"
+    ]
+  }
+}
+
+-- An order is overdue when installments due before cutoff_dt - OVERDUE_GRACE_DAYS are less than
+-- OVERDUE_PAID_RATIO repaid. A rollover replaces its parent's remaining schedule, but the parent's
+-- T+7 frozen repayment_plan still shows it, so parents superseded by a rollover are skipped.
+-- Rollovers are linked to the same-uid parent whose contract amount is closest (within
+-- ROLLOVER_CONTRACT_TOLERANCE, since rollover fees can shift it slightly) and whose first due date is
+-- closest to the rollover's loan_time (within ROLLOVER_LINK_DAYS).
+
+WITH orders AS (
+  SELECT
+    o.order_no,
+    o.uid,
+    o.is_rollover,
+    o.loan_time,
+    o.loan_amount,
+    o.total_repay_amount,
+    (
+      SELECT MIN(PARSE_DATETIME("%Y-%m-%d %H:%M:%S", JSON_VALUE(p, "$.due_time")))
+      FROM UNNEST(JSON_QUERY_ARRAY(o.repayment_plan)) AS p
+    ) AS first_due_time,
+    COALESCE((
+      SELECT SUM(CAST(JSON_VALUE(p, "$.amount") AS NUMERIC))
+      FROM UNNEST(JSON_QUERY_ARRAY(o.repayment_plan)) AS p
+      WHERE PARSE_DATETIME("%Y-%m-%d %H:%M:%S", JSON_VALUE(p, "$.due_time"))
+        < DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.OVERDUE_GRACE_DAYS} DAY)
+    ), NUMERIC '0') AS due_amt
+  FROM ${ref("stg_orders")} AS o
+  WHERE o.is_disbursed = TRUE
+    AND o.loan_time < ${constants.CUTOFF_DT}
+),
+rollover_parents AS (
+  SELECT
+    p.order_no AS parent_order_no
+  FROM orders AS r
+  INNER JOIN orders AS p
+    ON p.uid = r.uid
+    AND p.order_no != r.order_no
+    AND ABS(r.total_repay_amount - p.total_repay_amount)
+      <= p.total_repay_amount * ${constants.ROLLOVER_CONTRACT_TOLERANCE}
+    AND p.loan_time < r.loan_time
+    AND ABS(DATETIME_DIFF(r.loan_time, p.first_due_time, SECOND))
+      <= ${constants.ROLLOVER_LINK_DAYS} * 86400
+  WHERE r.is_rollover
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY r.order_no
+    ORDER BY
+      ABS(r.total_repay_amount - p.total_repay_amount) ASC,
+      ABS(DATETIME_DIFF(r.loan_time, p.first_due_time, SECOND)) ASC,
+      p.loan_time DESC,
+      p.order_no
+  ) = 1
+),
+repaid AS (
+  SELECT
+    r.order_no,
+    SUM(r.repay_amount) AS repay_amt
+  FROM ${ref("stg_repayments")} AS r
+  WHERE r.repay_time < ${constants.CUTOFF_DT}
+  GROUP BY r.order_no
+),
+order_status AS (
+  SELECT
+    o.uid,
+    o.loan_amount,
+    COALESCE(rp.repay_amt, NUMERIC '0') AS repay_amt,
+    sp.parent_order_no IS NOT NULL AS is_superseded,
+    o.due_amt,
+    sp.parent_order_no IS NULL
+      AND o.due_amt > 0
+      AND COALESCE(rp.repay_amt, NUMERIC '0') < o.due_amt * ${constants.OVERDUE_PAID_RATIO} AS is_overdue
+  FROM orders AS o
+  LEFT JOIN repaid AS rp
+    USING (order_no)
+  LEFT JOIN (SELECT DISTINCT parent_order_no FROM rollover_parents) AS sp
+    ON o.order_no = sp.parent_order_no
+)
+SELECT
+  uid,
+  SUM(loan_amount) AS loan_amt_to_date,
+  SUM(repay_amt) AS repay_amt_to_date,
+  SUM(repay_amt) - SUM(loan_amount) AS net_cashflow_to_date,
+  SUM(IF(is_superseded, NUMERIC '0', due_amt)) AS due_amt_to_date,
+  SUM(IF(is_overdue, GREATEST(due_amt - repay_amt, NUMERIC '0'), NUMERIC '0')) AS overdue_amt,
+  COUNTIF(is_overdue) AS overdue_orders_cnt,
+  LOGICAL_OR(is_overdue) AS is_overdue
+FROM order_status
+GROUP BY uid

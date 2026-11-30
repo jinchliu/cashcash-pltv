@@ -8,6 +8,15 @@ const HORIZON_DAYS = 180;
 const SETTLEMENT_BUFFER_DAYS = 30;
 const MATURITY_DAYS = HORIZON_DAYS + SETTLEMENT_BUFFER_DAYS;
 
+// Audience segmentation
+const AUDIENCE_SCORE_MAX_DAYS = 90; // D30 model scores are used only for registrants in [cutoff - 90d, cutoff - 30d]
+const BIND_CARD_NO_APPLY_MAX_DAYS = 90;
+const ORDER_SNAPSHOT_DAYS = 7; // orders land as T+7 snapshots, so outcomes of applications younger than this are unknown
+const OVERDUE_GRACE_DAYS = 7; // >= ORDER_SNAPSHOT_DAYS so that rollovers created near a due date have already landed
+const OVERDUE_PAID_RATIO = 0.9;
+const ROLLOVER_LINK_DAYS = 7;
+const ROLLOVER_CONTRACT_TOLERANCE = 0.1;
+
 module.exports = {
   CUTOFF_DT,
   CONVERSION_WINDOW_HOURS,
@@ -18,4 +27,11 @@ module.exports = {
   HORIZON_DAYS,
   SETTLEMENT_BUFFER_DAYS,
   MATURITY_DAYS,
+  AUDIENCE_SCORE_MAX_DAYS,
+  BIND_CARD_NO_APPLY_MAX_DAYS,
+  ORDER_SNAPSHOT_DAYS,
+  OVERDUE_GRACE_DAYS,
+  OVERDUE_PAID_RATIO,
+  ROLLOVER_LINK_DAYS,
+  ROLLOVER_CONTRACT_TOLERANCE,
 };

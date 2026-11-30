@@ -2,17 +2,28 @@ config {
   type: "table",
   tags: ["weekly"],
   dependencies: ["source_freshness"],
-  description: "Latest weekly Customer Match audience memberships driven by D30 Hurdle value scoring (high_pltv, low_pltv_exclude) and lifecycle state (registered_no_apply).",
+  description: "Latest weekly Customer Match audience memberships: one segment per uid, assigned by priority low_pltv_exclude > high_pltv > applied_not_disbursed > bind_card_no_apply > registered_no_apply.",
   assertions: {
-    uniqueKey: ["segment", "uid"],
-    nonNull: ["uid", "segment", "updated_at"]
+    uniqueKey: ["uid"],
+    nonNull: ["uid", "segment", "basis", "updated_at"]
   }
 }
+
+-- Segments (cutoff_dt = Monday 00:00 WIB of the weekly run):
+--   low_pltv_exclude       model:    registered in [cutoff - 90d, cutoff - 30d] with predicted D30 pLTV < 0
+--                          realized: any user currently overdue (user_repayment_status.is_overdue)
+--   high_pltv              model:    registered in [cutoff - 90d, cutoff - 30d], disbursed within D21 and predicted D30 pLTV > 0
+--                          realized: registered before cutoff - 90d with lifetime repayments > lifetime disbursements
+--                          (both exclude currently overdue users via segment priority)
+--   applied_not_disbursed  rule:     applied at least once more than 7 days ago (T+7 order outcome known) and never disbursed
+--   bind_card_no_apply     rule:     registered in [cutoff - 90d, cutoff - 7d), bound a card and never applied
+--   registered_no_apply    rule:     registered in [cutoff - 30d, cutoff - 7d), neither bound a card nor applied
 
 WITH target_features AS (
   SELECT
     f.* EXCEPT (register_time)
   FROM ${ref("audience_features")} AS f
+  WHERE f.register_time >= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.AUDIENCE_SCORE_MAX_DAYS} DAY)
 ),
 borrower_preds AS (
   SELECT
@@ -26,6 +37,7 @@ borrower_preds AS (
 value_preds AS (
   SELECT
     v.uid,
+    v.has_disb_d21,
     v.predicted_centered_observed_value + p.train_borrower_mean_clipped AS pred_cond_value
   FROM ML.PREDICT(
     MODEL ${ref("audience_value_model")},
@@ -36,58 +48,97 @@ value_preds AS (
 scored AS (
   SELECT
     bp.uid,
+    vp.has_disb_d21,
     bp.pred_borrower_prob * vp.pred_cond_value AS d30_pltv
   FROM borrower_preds AS bp
   INNER JOIN value_preds AS vp
     USING (uid)
 ),
-ranked_scores AS (
+user_events_to_date AS (
   SELECT
     uid,
-    d30_pltv,
-    ROW_NUMBER() OVER (ORDER BY d30_pltv DESC, uid ASC) AS rn_desc,
-    COUNT(*) OVER () AS total_scored
+    LOGICAL_OR(event_name = "apply") AS has_apply,
+    LOGICAL_OR(
+      event_name = "apply"
+      AND event_time < DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.ORDER_SNAPSHOT_DAYS} DAY)
+    ) AS has_settled_apply,
+    LOGICAL_OR(event_name = "bind_card") AS has_bind_card
+  FROM ${ref("stg_user_events")}
+  WHERE event_time < ${constants.CUTOFF_DT}
+  GROUP BY uid
+),
+disbursed_users AS (
+  SELECT DISTINCT
+    uid
+  FROM ${ref("stg_orders")}
+  WHERE is_disbursed = TRUE
+    AND loan_time < ${constants.CUTOFF_DT}
+),
+candidates AS (
+  -- Priority 1: exclusions
+  SELECT uid, "low_pltv_exclude" AS segment, "realized" AS basis, 1 AS priority
+  FROM ${ref("user_repayment_status")}
+  WHERE is_overdue
+
+  UNION ALL
+  SELECT uid, "low_pltv_exclude", "model", 1
   FROM scored
-),
-high_pltv AS (
-  SELECT
-    uid,
-    "high_pltv" AS segment
-  FROM ranked_scores
-  WHERE d30_pltv > 0
-    AND rn_desc <= CEIL(total_scored * 0.10)
-),
-low_pltv_exclude AS (
-  SELECT
-    uid,
-    "low_pltv_exclude" AS segment
-  FROM ranked_scores
   WHERE d30_pltv < 0
-),
-registered_no_apply AS (
+
+  -- Priority 2: high value
+  UNION ALL
+  SELECT uid, "high_pltv", "model", 2
+  FROM scored
+  WHERE has_disb_d21 = 1
+    AND d30_pltv > 0
+
+  UNION ALL
+  SELECT s.uid, "high_pltv", "realized", 2
+  FROM ${ref("user_repayment_status")} AS s
+  INNER JOIN ${ref("stg_users")} AS u
+    USING (uid)
+  WHERE u.register_time < DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.AUDIENCE_SCORE_MAX_DAYS} DAY)
+    AND s.net_cashflow_to_date > 0
+
+  -- Priority 3: applied but never disbursed
+  UNION ALL
+  SELECT e.uid, "applied_not_disbursed", "rule", 3
+  FROM user_events_to_date AS e
+  LEFT JOIN disbursed_users AS d
+    USING (uid)
+  WHERE e.has_settled_apply
+    AND d.uid IS NULL
+
+  -- Priority 4 and 5: registered without applying
+  UNION ALL
   SELECT
     u.uid,
-    "registered_no_apply" AS segment
+    IF(COALESCE(e.has_bind_card, FALSE), "bind_card_no_apply", "registered_no_apply"),
+    "rule",
+    IF(COALESCE(e.has_bind_card, FALSE), 4, 5)
   FROM ${ref("stg_users")} AS u
-  WHERE u.register_time >= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.NO_APPLY_MAX_DAYS} DAY)
-    AND u.register_time < DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.NO_APPLY_MIN_DAYS} DAY)
-    AND NOT EXISTS (
-      SELECT 1
-      FROM ${ref("stg_user_events")} AS e
-      WHERE e.uid = u.uid
-        AND e.event_name = "apply"
-        AND e.event_time < ${constants.CUTOFF_DT}
+  LEFT JOIN user_events_to_date AS e
+    USING (uid)
+  WHERE u.register_time < DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.NO_APPLY_MIN_DAYS} DAY)
+    AND NOT COALESCE(e.has_apply, FALSE)
+    AND (
+      (
+        COALESCE(e.has_bind_card, FALSE)
+        AND u.register_time >= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.BIND_CARD_NO_APPLY_MAX_DAYS} DAY)
+      )
+      OR (
+        NOT COALESCE(e.has_bind_card, FALSE)
+        AND u.register_time >= DATETIME_SUB(${constants.CUTOFF_DT}, INTERVAL ${constants.NO_APPLY_MAX_DAYS} DAY)
+      )
     )
-),
-unioned AS (
-  SELECT uid, segment FROM high_pltv
-  UNION ALL
-  SELECT uid, segment FROM low_pltv_exclude
-  UNION ALL
-  SELECT uid, segment FROM registered_no_apply
 )
 SELECT
   uid,
   segment,
+  basis,
   CURRENT_TIMESTAMP() AS updated_at
-FROM unioned
+FROM candidates
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY uid
+  ORDER BY priority ASC, IF(basis = "realized", 0, 1) ASC
+) = 1
