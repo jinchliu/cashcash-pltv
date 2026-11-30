@@ -35,6 +35,8 @@ $$
 = \mathbb{E}\!\left[\text{Observed value} \mid X_{\le \text{first\_loan\_time}}\right]
 $$
 
+- **Calibration (`pltv_calibration`):** Raw `pltv_model` scores over-predict recent cohorts, so a 10-bin monotone (weighted isotonic / PAV) map is fitted on the most recent mature cohort (`test` split): bins by ascending raw prediction, `calibrated_value` = PAV-smoothed average observed value per bin. The table is exported with the model artifacts and applied by the online API (raw `pltv` → calibrated value, e.g. by interpolating between bin `avg_pred` points) before upload to Google Ads. Because it is fitted on `test`, calibrated metrics on `test` are in-sample; `user_pltv` keeps the raw score for monitoring.
+
 ### 2. Audience value scoring (`audience` → Google Ads Customer Match)
 
 - **Population and anchor ($T_0 = D_0$):** All APP registrants reaching **D30** (`register_time <= cutoff_dt - INTERVAL 30 DAY`), anchored at $D_0 = \text{register\_time}$.
@@ -97,7 +99,7 @@ flowchart TD
 | --- | --- |
 | `sources/` | Declare `users`, `user_events`, `orders` and `repayments` in `vars.source_dataset`, plus the weekly source freshness assertion. |
 | `intermediate/` | Deduplicate the four append-only raw tables by primary key (`QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY time_col DESC) = 1`). |
-| `ml/pltv/` | Conversion pLTV track: `pltv_labels`, `pltv_priors`, `pltv_campaign_vocabulary`, `pltv_features`, `pltv_model`, `pltv_eval` and `pltv_eval_summary`. |
+| `ml/pltv/` | Conversion pLTV track: `pltv_labels`, `pltv_priors`, `pltv_campaign_vocabulary`, `pltv_features`, `pltv_model`, `pltv_calibration`, `pltv_eval` and `pltv_eval_summary`. |
 | `ml/audience/` | D30 Hurdle audience track: `audience_labels`, `audience_priors`, `audience_campaign_vocabulary`, `audience_features`, `audience_borrower_model`, `audience_value_model`, `audience_eval` and `audience_eval_summary`. |
 | `outputs/` | Populate `user_pltv` and `audience` (`weekly` tag). |
 

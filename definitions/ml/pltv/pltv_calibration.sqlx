@@ -1,0 +1,107 @@
+config {
+  type: "table",
+  tags: ["train"],
+  description: "Monotone (isotonic / PAV) decile calibration map for conversion pLTV, fitted on the most recent mature cohort (test split). Exported with the model so the online API maps raw pltv to calibrated pltv.",
+  assertions: {
+    uniqueKey: ["bin"],
+    nonNull: ["bin", "users_cnt", "pred_min", "pred_max", "avg_pred", "avg_actual", "calibrated_value"]
+  }
+}
+
+pre_operations {
+  CREATE TEMP FUNCTION pav_fit(y ARRAY<FLOAT64>, w ARRAY<FLOAT64>)
+  RETURNS ARRAY<FLOAT64>
+  LANGUAGE js AS r"""
+    // Weighted pool-adjacent-violators: returns a non-decreasing fit of y.
+    var v = [], wt = [], c = [];
+    for (var i = 0; i < y.length; i++) {
+      v.push(y[i]); wt.push(w[i]); c.push(1);
+      while (v.length > 1 && v[v.length - 2] > v[v.length - 1]) {
+        var n = v.length;
+        var nw = wt[n - 2] + wt[n - 1];
+        var nv = (v[n - 2] * wt[n - 2] + v[n - 1] * wt[n - 1]) / nw;
+        var nc = c[n - 2] + c[n - 1];
+        v.splice(n - 2, 2, nv);
+        wt.splice(n - 2, 2, nw);
+        c.splice(n - 2, 2, nc);
+      }
+    }
+    var out = [];
+    for (var j = 0; j < v.length; j++) {
+      for (var k = 0; k < c[j]; k++) out.push(v[j]);
+    }
+    return out;
+  """;
+}
+
+WITH fit_features AS (
+  SELECT
+    f.* EXCEPT (first_loan_time)
+  FROM ${ref("pltv_features")} AS f
+  INNER JOIN ${ref("pltv_labels")} AS l
+    USING (uid)
+  WHERE l.split = "test"
+),
+preds AS (
+  SELECT
+    v.uid,
+    v.predicted_centered_observed_value + p.train_mean_clipped AS pred_pltv
+  FROM ML.PREDICT(
+    MODEL ${ref("pltv_model")},
+    (SELECT * FROM fit_features)
+  ) AS v
+  CROSS JOIN ${ref("pltv_priors")} AS p
+),
+binned AS (
+  SELECT
+    pr.pred_pltv,
+    CAST(l.observed_value AS FLOAT64) AS actual_value,
+    -- bin 1 = lowest predicted pLTV, bin 10 = highest
+    NTILE(10) OVER (ORDER BY pr.pred_pltv ASC, l.uid ASC) AS bin
+  FROM preds AS pr
+  INNER JOIN ${ref("pltv_labels")} AS l
+    USING (uid)
+),
+agg AS (
+  SELECT
+    bin,
+    COUNT(*) AS users_cnt,
+    MIN(pred_pltv) AS pred_min,
+    MAX(pred_pltv) AS pred_max,
+    AVG(pred_pltv) AS avg_pred,
+    AVG(actual_value) AS avg_actual
+  FROM binned
+  GROUP BY bin
+),
+fitted AS (
+  SELECT
+    pav_fit(
+      ARRAY_AGG(avg_actual ORDER BY bin),
+      ARRAY_AGG(CAST(users_cnt AS FLOAT64) ORDER BY bin)
+    ) AS fit
+  FROM agg
+)
+SELECT
+  a.bin,
+  a.users_cnt,
+  ROUND(a.pred_min, 2) AS pred_min,
+  ROUND(a.pred_max, 2) AS pred_max,
+  ROUND(a.avg_pred, 2) AS avg_pred,
+  ROUND(a.avg_actual, 2) AS avg_actual,
+  ROUND(f.fit[OFFSET(a.bin - 1)], 2) AS calibrated_value,
+  ROUND(SAFE_DIVIDE(a.avg_pred, a.avg_actual), 4) AS raw_calibration_ratio,
+  CURRENT_TIMESTAMP() AS fitted_at
+FROM agg AS a
+CROSS JOIN fitted AS f
+ORDER BY a.bin
+
+post_operations {
+  ASSERT (
+    SELECT COUNT(*) = 10
+      AND LOGICAL_AND(calibrated_value >= prev_value OR prev_value IS NULL)
+    FROM (
+      SELECT calibrated_value, LAG(calibrated_value) OVER (ORDER BY bin) AS prev_value
+      FROM ${self()}
+    )
+  ) AS "pltv_calibration must have 10 bins with non-decreasing calibrated_value."
+}
